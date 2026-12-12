@@ -797,11 +797,20 @@ function hasSuccessfulNativeTestSummary(output, errorText) {
   return unittestSummary.test(summary) || nodeSummary.test(summary);
 }
 
+const PRE_TOOL_HOOK_OR_PERMISSION_DENIED_RE =
+  /^(?:Encountered error in (?:tool|step) execution:\s*)?(?:tool call denied by pre-tool hook:|permission check failed for\b)/i;
+
 function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseText, explicitError, checkMeta = null, isVerify = false, rawCmd = "") {
   const body = stripTranscriptStepHeaders(rawResponseText);
 
   if (BG_RUNNING_RE.test(body) && !explicitError) {
     return { backgroundRunning: true, failed: false, errSig: "" };
+  }
+
+  // Commands blocked before execution by a PreToolUse hook or host permission denial
+  // never ran: never record them as real test/verify failures and never clear prior failures.
+  if (typeof errorText === "string" && PRE_TOOL_HOOK_OR_PERMISSION_DENIED_RE.test(errorText.trim())) {
+    return { backgroundRunning: false, terminal: false, failed: false, nonExecuted: true, errSig: "" };
   }
 
   let failed = false;
@@ -1319,7 +1328,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
       baseIsVerify,
       cmdStr
     );
-    if (cmdOutcome.backgroundRunning) {
+    if (cmdOutcome.backgroundRunning || cmdOutcome.nonExecuted) {
       return [];
     }
     const isVerify = cmdOutcome.failedIsVerify !== undefined ? cmdOutcome.failedIsVerify : baseIsVerify;

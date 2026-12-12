@@ -6,6 +6,7 @@
  * - Host-verified Ground Truth prompt injection (both flat & Subagents[] payloads, anti-spoofing)
  * - Strict research blind-review Verdict parser with contradictory-pass protection
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { nonEmptyString, parseMaybeJson, sanitizeSnippet } from "./common.mjs";
@@ -629,6 +630,69 @@ function evaluateStrictlyAdditiveText(addedText, filePath) {
   return { safe: true, addedAsserts, addedCases };
 }
 
+const DIRECTIVE_COMMENT_RE =
+  /(?:@ts-(?:ignore|expect-error|nocheck)|eslint-disable|biome-ignore|(?:istanbul|c8|v8)\s+ignore|\bnoqa\b|type\s*:\s*ignore|pragma\s*:\s*no\s*cover|\/\*|\*\/)/i;
+
+const PURE_ASSERTION_STMT_START_RE =
+  /^(?:assert(?:\.[A-Za-z_$][\w$]*|\s*\(|\s+)|expect\s*\(|t\.assert(?:\.[A-Za-z_$][\w$]*)?\s*\(|self\.assert[A-Za-z_]\w*\s*\(|pytest\.raises\s*\()/;
+
+const MID_INSERT_MUTATION_RE =
+  /\b(?:const|let|var|function|class|import|export|async\s+function|fs|process|global|globalThis|window)\b|\.(?:push|pop|shift|unshift|splice|sort|reverse|fill|set|delete|clear|add|assign|defineProperty|setPrototypeOf|writeFile\w*|appendFile\w*|rm\w*|unlink\w*|mkdir\w*)\s*\(/;
+
+function isPureNonDirectiveSingleLineComment(line, filePath = "") {
+  const t = String(line || "").trim();
+  if (!t || DIRECTIVE_COMMENT_RE.test(t)) return false;
+  if (/\.py$/i.test(filePath)) return /^#/.test(t);
+  return /^\/\//.test(t);
+}
+
+function isSafeMidBlockPureAssertionChunk(chunkText, filePath) {
+  const base = evaluateStrictlyAdditiveText(chunkText, filePath);
+  if (!base.safe || base.addedAsserts < 1) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  const masked = maskCodeForAudit(chunkText, filePath);
+  if (MID_INSERT_MUTATION_RE.test(masked)) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  const rawLines = String(chunkText || "").replace(/\r\n/g, "\n").split("\n");
+  const maskedLines = String(masked || "").replace(/\r\n/g, "\n").split("\n");
+  let depth = 0;
+  let needStmtHead = true;
+  for (let i = 0; i < rawLines.length; i++) {
+    const rawTrim = rawLines[i].trim();
+    if (!rawTrim || isPureNonDirectiveSingleLineComment(rawTrim, filePath)) continue;
+    const maskedLine = maskedLines[i] || "";
+    let j = 0;
+    while (j < maskedLine.length) {
+      while (j < maskedLine.length && /\s/.test(maskedLine[j])) j += 1;
+      if (j >= maskedLine.length) break;
+      if (depth === 0 && maskedLine[j] === ";") {
+        needStmtHead = true;
+        j += 1;
+        continue;
+      }
+      if (depth === 0 && needStmtHead) {
+        if (!PURE_ASSERTION_STMT_START_RE.test(maskedLine.slice(j))) {
+          return { safe: false, addedAsserts: 0, addedCases: 0 };
+        }
+        needStmtHead = false;
+      }
+      const ch = maskedLine[j];
+      if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+      else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+      j += 1;
+    }
+    if (depth === 0) {
+      needStmtHead = true;
+    }
+  }
+  if (depth !== 0) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  return base;
+}
+
 function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
   // Rule 1: zero weakening or skip signals (including conditional skips during red phase)
   if (
@@ -681,7 +745,540 @@ function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
     }
   }
 
+  // Mode C: Preserved-context pure-assertion insertion (optionally with non-directive single-line comment updates).
+  // Every non-blank, non-comment executable line of `before` MUST appear verbatim in the exact same order in `after`.
+  const aSlice = aLastNonEmpty >= aFirstNonEmpty ? afterLines.slice(aFirstNonEmpty, aLastNonEmpty + 1) : [];
+  if (aSlice.length > 0) {
+    const bCodeLines = [];
+    for (const line of bTrimmed) {
+      if (!line.trim() || isPureNonDirectiveSingleLineComment(line, filePath)) continue;
+      bCodeLines.push(line);
+    }
+    if (bCodeLines.length > 0) {
+      const matchedAfterIdx = new Set();
+      let cursor = 0;
+      let allCodeMatched = true;
+      for (const codeLine of bCodeLines) {
+        let found = -1;
+        for (let ai = cursor; ai < aSlice.length; ai++) {
+          if (aSlice[ai] === codeLine) {
+            found = ai;
+            break;
+          }
+        }
+        if (found < 0) {
+          allCodeMatched = false;
+          break;
+        }
+        matchedAfterIdx.add(found);
+        cursor = found + 1;
+      }
+      if (allCodeMatched) {
+        // Group unmatched lines of `aSlice` into contiguous gaps and validate every gap
+        const gaps = [];
+        let gStart = -1;
+        for (let ai = 0; ai < aSlice.length; ai++) {
+          if (!matchedAfterIdx.has(ai)) {
+            if (gStart < 0) gStart = ai;
+          } else if (gStart >= 0) {
+            gaps.push({ start: gStart, end: ai - 1 });
+            gStart = -1;
+          }
+        }
+        if (gStart >= 0) gaps.push({ start: gStart, end: aSlice.length - 1 });
+
+        let totalAddedAsserts = 0;
+        let totalAddedCases = 0;
+        let modeCSafe = true;
+        for (const gap of gaps) {
+          const gapLines = aSlice.slice(gap.start, gap.end + 1);
+          const hasNonCommentCode = gapLines.some(
+            (l) => l.trim() && !isPureNonDirectiveSingleLineComment(l, filePath)
+          );
+          if (!hasNonCommentCode) {
+            // Ensure no block-comment markers or directive comments slipped in
+            if (gapLines.some((l) => l.trim() && !isPureNonDirectiveSingleLineComment(l, filePath))) {
+              modeCSafe = false;
+              break;
+            }
+            continue;
+          }
+          const gapText = gapLines.join("\n");
+          const remainingMatchedCode = [];
+          for (let ai = gap.end + 1; ai < aSlice.length; ai++) {
+            if (matchedAfterIdx.has(ai)) remainingMatchedCode.push(aSlice[ai]);
+          }
+          const isTrailingOrBeforeClosing =
+            remainingMatchedCode.length === 0 || isSafeClosingBoundaryBlock(remainingMatchedCode, filePath);
+          const check = isTrailingOrBeforeClosing
+            ? evaluateStrictlyAdditiveText(gapText, filePath)
+            : isSafeMidBlockPureAssertionChunk(gapText, filePath);
+          if (!check.safe) {
+            modeCSafe = false;
+            break;
+          }
+          totalAddedAsserts += check.addedAsserts;
+          totalAddedCases += check.addedCases;
+        }
+        if (modeCSafe && (totalAddedAsserts >= 1 || totalAddedCases >= 1)) {
+          return { safe: true, addedAsserts: totalAddedAsserts, addedCases: totalAddedCases };
+        }
+      }
+    }
+  }
+
   return { safe: false, addedAsserts: 0, addedCases: 0 };
+}
+
+// ============================================================================
+// 1B. Session Unbaselined New Test Code Tracking (anti-false-positive red lock)
+// ============================================================================
+
+const MAX_UNBASELINED_FILES = 16;
+const MAX_UNBASELINED_BLOCKS_PER_FILE = 12;
+const MAX_UNBASELINED_HASHES_PER_BLOCK = 600;
+const MAX_UNBASELINED_TOTAL_HASHES = 2400;
+const MAX_LCS_CELLS = 200_000;
+const TRIVIAL_LINE_RE = /^[}\]);,]+$/;
+
+function hashTestCodeLine(rawLine) {
+  const norm = String(rawLine || "").trim();
+  if (!norm) return "";
+  return crypto.createHash("sha256").update(norm).digest("hex").slice(0, 16);
+}
+
+function isSubstantiveTestLine(rawLine) {
+  const t = String(rawLine || "").trim();
+  return t.length >= 24 && !TRIVIAL_LINE_RE.test(t);
+}
+
+function linesToHashArray(lines) {
+  const out = [];
+  for (const l of lines) {
+    const h = hashTestCodeLine(l);
+    if (h) out.push(h);
+  }
+  return out;
+}
+
+function findContiguousSubarrayIndex(haystack, needle) {
+  if (!Array.isArray(haystack) || !Array.isArray(needle) || needle.length === 0 || needle.length > haystack.length) {
+    return -1;
+  }
+  const limit = haystack.length - needle.length;
+  for (let i = 0; i <= limit; i++) {
+    let ok = true;
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return i;
+  }
+  return -1;
+}
+
+/**
+ * Extract strictly-inserted line blocks from `(before, after)` where ZERO lines
+ * were removed at that diff position (lines that replaced existing code are NEVER extracted).
+ */
+export function extractPurelyAddedTestBlocks(before, after) {
+  const bLines = String(before || "").replace(/\r\n/g, "\n").split("\n");
+  const aLines = String(after || "").replace(/\r\n/g, "\n").split("\n");
+  let p = 0;
+  while (p < bLines.length && p < aLines.length && bLines[p] === aLines[p]) p += 1;
+  let s = 0;
+  while (
+    s < bLines.length - p &&
+    s < aLines.length - p &&
+    bLines[bLines.length - 1 - s] === aLines[aLines.length - 1 - s]
+  ) {
+    s += 1;
+  }
+  const bMid = bLines.slice(p, bLines.length - s);
+  const aMid = aLines.slice(p, aLines.length - s);
+  if (aMid.length === 0) return [];
+  if (bMid.length === 0) {
+    const hashes = linesToHashArray(aMid);
+    return hashes.length > 0 ? [hashes] : [];
+  }
+  if (bMid.length * aMid.length > MAX_LCS_CELLS) {
+    return [];
+  }
+  // Standard O(M*N) LCS DP to align unchanged anchor lines and isolate pure-insertion runs
+  const m = bMid.length;
+  const n = aMid.length;
+  const dp = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (bMid[i] === aMid[j]) dp[i][j] = dp[i + 1][j + 1] + 1;
+      else dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+    }
+  }
+  const blocks = [];
+  let i = 0;
+  let j = 0;
+  while (i < m || j < n) {
+    if (i < m && j < n && bMid[i] === aMid[j]) {
+      i += 1;
+      j += 1;
+      continue;
+    }
+    const remStart = i;
+    const addStart = j;
+    while (i < m || j < n) {
+      if (i < m && j < n && bMid[i] === aMid[j]) break;
+      if (i < m && (j >= n || dp[i + 1][j] >= dp[i][j + 1])) {
+        i += 1;
+      } else {
+        j += 1;
+      }
+    }
+    // Only record pure insertions (zero lines removed in this diff slot!)
+    if (i === remStart && j > addStart) {
+      const hashes = linesToHashArray(aMid.slice(addStart, j));
+      if (hashes.length > 0) blocks.push(hashes);
+    }
+  }
+  return blocks;
+}
+
+function cloneUnbaselinedMap(rawMap) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== "object" || Array.isArray(rawMap)) return out;
+  for (const [k, v] of Object.entries(rawMap)) {
+    if (!k || !v || typeof v !== "object") continue;
+    const blocks = Array.isArray(v.blocks)
+      ? v.blocks
+          .filter((b) => b && Array.isArray(b.hashes) && b.hashes.length > 0)
+          .map((b) => ({
+            hashes: b.hashes.filter((h) => typeof h === "string" && h.length > 0).slice(0, MAX_UNBASELINED_HASHES_PER_BLOCK),
+            stepIdx: Number.isSafeInteger(b.stepIdx) && b.stepIdx >= 0 ? b.stepIdx : null,
+            ts: Number(b.ts) || 0
+          }))
+          .filter((b) => b.hashes.length > 0)
+      : [];
+    out[k] = {
+      createdNew: Boolean(v.createdNew),
+      scopeDir: typeof v.scopeDir === "string" ? v.scopeDir : "",
+      recordedStep: Number.isSafeInteger(v.recordedStep) && v.recordedStep >= 0 ? v.recordedStep : null,
+      recordedTs: Number(v.recordedTs) || 0,
+      blocks
+    };
+  }
+  return out;
+}
+
+function enforceUnbaselinedBounds(map) {
+  const keys = Object.keys(map);
+  if (keys.length > MAX_UNBASELINED_FILES) {
+    keys
+      .sort((a, b) => (map[a]?.recordedTs || 0) - (map[b]?.recordedTs || 0))
+      .slice(0, keys.length - MAX_UNBASELINED_FILES)
+      .forEach((k) => delete map[k]);
+  }
+  let totalHashes = 0;
+  for (const entry of Object.values(map)) {
+    if (entry.blocks.length > MAX_UNBASELINED_BLOCKS_PER_FILE) {
+      entry.blocks = entry.blocks.slice(-MAX_UNBASELINED_BLOCKS_PER_FILE);
+    }
+    for (const blk of entry.blocks) {
+      if (blk.hashes.length > MAX_UNBASELINED_HASHES_PER_BLOCK) {
+        blk.hashes = blk.hashes.slice(0, MAX_UNBASELINED_HASHES_PER_BLOCK);
+      }
+      totalHashes += blk.hashes.length;
+    }
+  }
+  while (totalHashes > MAX_UNBASELINED_TOTAL_HASHES) {
+    let oldestKey = "";
+    let oldestTs = Infinity;
+    for (const [k, entry] of Object.entries(map)) {
+      if (entry.blocks.length > 0) {
+        const ts = entry.blocks[0].ts || 0;
+        if (ts < oldestTs) {
+          oldestTs = ts;
+          oldestKey = k;
+        }
+      }
+    }
+    if (!oldestKey) break;
+    const dropped = map[oldestKey].blocks.shift();
+    totalHashes -= dropped?.hashes?.length || 0;
+    if (!map[oldestKey].createdNew && map[oldestKey].blocks.length === 0) {
+      delete map[oldestKey];
+    }
+  }
+}
+
+export function pruneGraduatedUnbaselinedTests(rawMap, resolvedEvents = [], workspaceRoots = []) {
+  const next = cloneUnbaselinedMap(rawMap);
+  const normRoots = (Array.isArray(workspaceRoots) ? workspaceRoots : [])
+    .filter((r) => typeof r === "string" && r.trim() && path.isAbsolute(r.trim()))
+    .map((r) => path.resolve(r.trim()));
+
+  const abortedEditSteps = new Set();
+  const passingVerifies = [];
+  for (const ev of Array.isArray(resolvedEvents) ? resolvedEvents : []) {
+    if (!ev || typeof ev !== "object") continue;
+    const step = Number.isSafeInteger(ev.stepIdx) && ev.stepIdx >= 0 ? ev.stepIdx : null;
+    if (ev.kind === "edit" && (ev.failed || ev.abortedNoWrite) && step !== null) {
+      abortedEditSteps.add(step);
+      continue;
+    }
+    if (
+      ev.kind === "cmd" &&
+      !ev.failed &&
+      ev.isVerify &&
+      ev.terminal !== false &&
+      !ev.pending &&
+      !ev.evidenceUnknown &&
+      !ev.isFakeGreen &&
+      !ev.isReadOnlyCmd &&
+      !ev.backgroundRunning
+    ) {
+      const dirs = [];
+      if (Array.isArray(ev.verifyScopes) && ev.verifyScopes.length > 0) {
+        for (const sc of ev.verifyScopes) {
+          if (sc?.d) dirs.push(sc.d);
+        }
+      }
+      if (dirs.length === 0 && Array.isArray(ev.deliveryEvidence?.checked)) {
+        for (const c of ev.deliveryEvidence.checked) {
+          if (c?.runDir) dirs.push(c.runDir);
+        }
+      }
+      if (dirs.length === 0 && typeof ev.runDir === "string" && ev.runDir) {
+        dirs.push(ev.runDir);
+      }
+      const scopes = dirs
+        .map((d) => (normRoots.length > 0 && path.isAbsolute(d) ? resolveSubrepoScopeForPath(d, normRoots) || path.resolve(d) : path.isAbsolute(d) ? path.resolve(d) : ""))
+        .filter(Boolean);
+      const rawCmd = typeof ev.cmd === "string" ? ev.cmd : "";
+      const scopeCmds = Array.isArray(ev.verifyScopes) ? ev.verifyScopes.map((s) => s?.c || "").join(" ") : "";
+      const isSubset = Boolean(ev.isFilteredSubset || isFilteredTestSubsetCommand(rawCmd));
+      passingVerifies.push({
+        stepIdx: step,
+        ts: Number(ev.ts) || 0,
+        scopes,
+        isSubset,
+        cmdLower: `${rawCmd} ${scopeCmds}`.toLowerCase()
+      });
+    }
+  }
+
+  const isAfter = (pev, recStep, recTs) => {
+    if (pev.stepIdx !== null && recStep !== null) return pev.stepIdx > recStep;
+    return pev.ts > recTs;
+  };
+  const passGraduatesEntry = (pev, entryScope, fileKey) => {
+    const scopeOk =
+      !entryScope ||
+      pev.scopes.length === 0 ||
+      pev.scopes.some((ps) => inside(ps, entryScope) || inside(entryScope, ps));
+    if (!scopeOk) return false;
+    if (!pev.isSubset) return true;
+    const base = path.basename(fileKey).toLowerCase();
+    return Boolean(base && pev.cmdLower.includes(base));
+  };
+
+  for (const [fileKey, entry] of Object.entries(next)) {
+    if (entry.createdNew) {
+      if (entry.recordedStep !== null && abortedEditSteps.has(entry.recordedStep)) {
+        entry.createdNew = false;
+      } else if (passingVerifies.some((pev) => isAfter(pev, entry.recordedStep, entry.recordedTs) && passGraduatesEntry(pev, entry.scopeDir, fileKey))) {
+        entry.createdNew = false;
+      }
+    }
+    entry.blocks = entry.blocks.filter((blk) => {
+      if (blk.stepIdx !== null && abortedEditSteps.has(blk.stepIdx)) return false;
+      return !passingVerifies.some((pev) => isAfter(pev, blk.stepIdx, blk.ts) && passGraduatesEntry(pev, entry.scopeDir, fileKey));
+    });
+    if (!entry.createdNew && entry.blocks.length === 0) {
+      delete next[fileKey];
+    }
+  }
+  return next;
+}
+
+export function isTestEditCoveredByUnbaselined(fileEntry, entryState) {
+  if (!fileEntry || !entryState || typeof entryState !== "object") {
+    return { covered: false, updatedBlocks: null };
+  }
+  if (entryState.createdNew) {
+    return { covered: true, updatedBlocks: entryState.blocks };
+  }
+  if (fileEntry.writeMode !== "edit" || !Array.isArray(entryState.blocks) || entryState.blocks.length === 0) {
+    return { covered: false, updatedBlocks: null };
+  }
+  const hunks = Array.isArray(fileEntry._hunks) ? fileEntry._hunks : [];
+  if (hunks.length === 0) {
+    return { covered: false, updatedBlocks: null };
+  }
+
+  const workingBlocks = entryState.blocks.map((b) => ({ ...b, hashes: [...b.hashes] }));
+
+  for (const hunk of hunks) {
+    if (hunk.strictlyAdditiveSafe) continue;
+    const bLines = String(hunk.before || "").replace(/\r\n/g, "\n").split("\n");
+    const aLines = String(hunk.after || "").replace(/\r\n/g, "\n").split("\n");
+    const targetHashes = linesToHashArray(bLines);
+    const replHashes = linesToHashArray(aLines);
+    const targetTrimmedLen = bLines.map((l) => l.trim()).filter(Boolean).join("\n").length;
+
+    let matched = false;
+    // Path 1: Entire `Target` non-empty lines match contiguously inside an unbaselined added block
+    if (targetHashes.length > 0 && (targetHashes.length >= 2 || targetTrimmedLen >= 24)) {
+      for (const blk of workingBlocks) {
+        const pos = findContiguousSubarrayIndex(blk.hashes, targetHashes);
+        if (pos >= 0) {
+          blk.hashes.splice(pos, targetHashes.length, ...replHashes);
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) continue;
+
+    // Path 2: `Target` straddles pre-existing unchanged context + newly-added lines being edited.
+    // Every changed/removed line MUST form a contiguous substantive subarray inside an unbaselined block,
+    // while unchanged prefix/suffix lines remain preserved verbatim.
+    let p = 0;
+    while (p < bLines.length && p < aLines.length && bLines[p] === aLines[p]) p += 1;
+    let s = 0;
+    while (
+      s < bLines.length - p &&
+      s < aLines.length - p &&
+      bLines[bLines.length - 1 - s] === aLines[aLines.length - 1 - s]
+    ) {
+      s += 1;
+    }
+    const removedSlice = bLines.slice(p, bLines.length - s);
+    const addedSlice = aLines.slice(p, aLines.length - s);
+    const removedNonEmpty = removedSlice.map((l) => l.trim()).filter(Boolean);
+    const removedHashes = linesToHashArray(removedSlice);
+    const addedHashes = linesToHashArray(addedSlice);
+    if (removedHashes.length === 0 || !removedNonEmpty.some((l) => isSubstantiveTestLine(l))) {
+      return { covered: false, updatedBlocks: null };
+    }
+    const prevContextHashes = linesToHashArray(bLines.slice(0, p));
+    const nextContextHashes = linesToHashArray(bLines.slice(bLines.length - s));
+    const prevAnchor = prevContextHashes.length > 0 ? prevContextHashes[prevContextHashes.length - 1] : "";
+    const nextAnchor = nextContextHashes.length > 0 ? nextContextHashes[0] : "";
+    const hasSurroundingContext = Boolean(prevAnchor || nextAnchor);
+    for (const blk of workingBlocks) {
+      let pos = -1;
+      let matchLen = removedHashes.length;
+      let replaceOffset = 0;
+      if (prevAnchor) {
+        const anchored = [prevAnchor, ...removedHashes];
+        const idx = findContiguousSubarrayIndex(blk.hashes, anchored);
+        if (idx >= 0) {
+          pos = idx + 1;
+          replaceOffset = 0;
+        }
+      }
+      if (pos < 0 && nextAnchor) {
+        const anchored = [...removedHashes, nextAnchor];
+        const idx = findContiguousSubarrayIndex(blk.hashes, anchored);
+        if (idx >= 0) {
+          pos = idx;
+          replaceOffset = 0;
+        }
+      }
+      // Without adjacent newly-added anchor context, require >=2 contiguous removed lines
+      // so an isolated boilerplate line inside an older test cannot piggyback on a new block.
+      if (pos < 0 && (!hasSurroundingContext || removedHashes.length >= 2)) {
+        pos = findContiguousSubarrayIndex(blk.hashes, removedHashes);
+      }
+      if (pos >= 0) {
+        blk.hashes.splice(pos + replaceOffset, matchLen, ...addedHashes);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return { covered: false, updatedBlocks: null };
+    }
+  }
+
+  return { covered: true, updatedBlocks: workingBlocks };
+}
+
+export function recordUnbaselinedTestEdits(baseMap, integrity, { stepIdx = null, nowMs = Date.now(), workspaceRoots = [], updatedBlocksByKey = null } = {}) {
+  if (!integrity || typeof integrity !== "object") {
+    return { map: baseMap, changed: false };
+  }
+  const next = cloneUnbaselinedMap(baseMap);
+  const normRoots = (Array.isArray(workspaceRoots) ? workspaceRoots : [])
+    .filter((r) => typeof r === "string" && r.trim() && path.isAbsolute(r.trim()))
+    .map((r) => path.resolve(r.trim()));
+  const safeStep = Number.isSafeInteger(stepIdx) && stepIdx >= 0 ? stepIdx : null;
+  let changed = false;
+
+  const ensureEntry = (key, absPath) => {
+    if (!next[key]) {
+      const scopeDir = absPath && normRoots.length > 0 ? resolveSubrepoScopeForPath(absPath, normRoots) : "";
+      next[key] = {
+        createdNew: false,
+        scopeDir,
+        recordedStep: safeStep,
+        recordedTs: nowMs,
+        blocks: []
+      };
+    }
+    return next[key];
+  };
+
+  for (const nf of Array.isArray(integrity.newTestFiles) ? integrity.newTestFiles : []) {
+    if (!nf?.key) continue;
+    const entry = ensureEntry(nf.key, nf.absPath);
+    entry.createdNew = true;
+    entry.recordedStep = safeStep;
+    entry.recordedTs = nowMs;
+    changed = true;
+  }
+
+  if (updatedBlocksByKey instanceof Map) {
+    for (const [k, blocks] of updatedBlocksByKey.entries()) {
+      if (next[k] && Array.isArray(blocks)) {
+        next[k].blocks = blocks;
+        changed = true;
+      }
+    }
+  }
+
+  for (const ef of Array.isArray(integrity.existingTestFiles) ? integrity.existingTestFiles : []) {
+    if (!ef?.key) continue;
+    if (next[ef.key]?.createdNew) continue;
+    const wasUpdatedViaUnbaselined = updatedBlocksByKey instanceof Map && updatedBlocksByKey.has(ef.key);
+    if (wasUpdatedViaUnbaselined) continue;
+    if (ef.writeMode === "append" && Array.isArray(ef._pureAddedBlocks) && ef._pureAddedBlocks.length > 0) {
+      const entry = ensureEntry(ef.key, ef.absPath);
+      for (const hashes of ef._pureAddedBlocks) {
+        if (hashes.length > 0) {
+          entry.blocks.push({ hashes, stepIdx: safeStep, ts: nowMs });
+          changed = true;
+        }
+      }
+    } else if (ef.writeMode === "edit" && Array.isArray(ef._hunks)) {
+      for (const hunk of ef._hunks) {
+        const addedBlocks = extractPurelyAddedTestBlocks(hunk.before, hunk.after);
+        if (addedBlocks.length > 0) {
+          const entry = ensureEntry(ef.key, ef.absPath);
+          for (const hashes of addedBlocks) {
+            entry.blocks.push({ hashes, stepIdx: safeStep, ts: nowMs });
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (changed) {
+    enforceUnbaselinedBounds(next);
+  }
+  return { map: next, changed };
 }
 
 export function analyzeEditIntegrity(tool, args, options = {}) {
@@ -694,6 +1291,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
 
   const files = [];
   const existingTestFiles = [];
+  const newTestFiles = [];
   const configTampering = [];
   const weakeningEntries = [];
   const allSkipSampleMap = new Map();
@@ -816,6 +1414,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
     }
 
     if (isTest && (disk.exists || (writeMode === "overwrite" && isOverwriteFlag))) {
+      const appendHashes = writeMode === "append" ? linesToHashArray(newContent.replace(/\r\n/g, "\n").split("\n")) : [];
       existingTestFiles.push({
         key,
         path: label,
@@ -823,7 +1422,16 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         ...(absPath ? { absPath } : {}),
         writeMode,
         strictlyAdditiveSafe: writeStrictlyAdditiveSafe,
+        ...(appendHashes.length > 0 ? { _pureAddedBlocks: [appendHashes] } : {}),
         ...(writeSummary ? { summary: writeSummary } : {})
+      });
+    } else if (isTest && writeMode === "new" && !disk.exists) {
+      newTestFiles.push({
+        key,
+        path: label,
+        label,
+        ...(absPath ? { absPath } : {}),
+        writeMode: "new"
       });
     }
 
@@ -856,6 +1464,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
           : null,
       configTampering,
       existingTestFiles,
+      newTestFiles,
       coverageIncomplete
     };
   }
@@ -909,6 +1518,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         addedCases: 0,
         changedHunks: 0,
         allHunksStrictlyAdditiveSafe: true,
+        hunks: [],
         configReasons: []
       };
       perFile.set(key, stats);
@@ -937,6 +1547,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         stats.beforeAsserts += bAsserts;
         stats.afterAsserts += aAsserts;
         const addEval = evaluateHunkStrictlyAdditive(before, after, cleanedFile, m);
+        stats.hunks.push({ before, after, strictlyAdditiveSafe: Boolean(addEval.safe) });
         if (addEval.safe) {
           stats.addedAsserts += addEval.addedAsserts;
           stats.addedCases += addEval.addedCases;
@@ -973,6 +1584,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         ...(stats.absPath ? { absPath: stats.absPath } : {}),
         writeMode: "edit",
         strictlyAdditiveSafe,
+        _hunks: stats.hunks,
         summary: {
           addedLines: stats.addedLines,
           removedLines: stats.removedLines,
@@ -1029,6 +1641,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         : null,
     configTampering,
     existingTestFiles,
+    newTestFiles,
     coverageIncomplete
   };
 }
@@ -1121,7 +1734,7 @@ function extractTopLevelDelimitedBodies(str, openCh, closeCh) {
   return bodies;
 }
 
-function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0) {
+function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0, { allowStrictPsPrint = false } = {}) {
   const tryHit = findTryCatchVerifyBlock(unwrapped, unquoted);
   if (tryHit) return tryHit;
 
@@ -1141,6 +1754,13 @@ function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0) {
     const stmtHasVerify = hasVerifyCommand(stmtRaw);
 
     if (stmtHasVerify) {
+      const wrappedByPrint = /^(?:Write-Output|Write-Host|echo)\b/i.exec(stmtUnquoted);
+      if (wrappedByPrint) {
+        return {
+          reason: `测试命令包含掩盖失败退出码的伪绿写法（${wrappedByPrint[0]} 包裹验证命令）`,
+          match: wrappedByPrint[0]
+        };
+      }
       const intra = INTRA_STMT_HARD_FAKE_GREEN_RE.exec(stmtUnquoted);
       if (intra) {
         return {
@@ -1168,10 +1788,16 @@ function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0) {
     if (sawVerify) {
       const post = POST_VERIFY_STMT_HARD_FAKE_GREEN_RE.exec(stmtUnquoted);
       if (post) {
-        return {
-          reason: `测试命令包含掩盖失败退出码的伪绿写法（; ${post[0].trim()}）`,
-          match: `; ${post[0].trim()}`
-        };
+        const isStrictPsBanner =
+          allowStrictPsPrint &&
+          depth === 0 &&
+          /^(?:echo|Write-Host|Write-Output)\b/i.test(post[0]);
+        if (!isStrictPsBanner) {
+          return {
+            reason: `测试命令包含掩盖失败退出码的伪绿写法（; ${post[0].trim()}）`,
+            match: `; ${post[0].trim()}`
+          };
+        }
       }
       const zeroExit = POST_VERIFY_ZERO_EXIT_RE.exec(stmtUnquoted);
       if (zeroExit) {
@@ -1197,7 +1823,8 @@ export function detectHardFakeGreenCommand(rawCmd) {
   const unwrapped = unwrapSubshellCommands(rawCmd);
   if (!hasVerifyCommand(unwrapped)) return null;
   const unquoted = stripQuotedShellArgs(unwrapped);
-  return scanScopedHardFakeGreen(unwrapped, unquoted, 0);
+  const allowStrictPsPrint = parseStrictAndChain(unwrapped, { allowPowerShellFailFast: true }).ok;
+  return scanScopedHardFakeGreen(unwrapped, unquoted, 0, { allowStrictPsPrint });
 }
 
 /**

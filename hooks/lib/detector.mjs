@@ -39,8 +39,11 @@ import {
   formatWeakeningHitSamplesZh,
   hasMultiItemRequirements,
   isTargetFilesInRedPhaseScope,
+  isTestEditCoveredByUnbaselined,
   MAX_GROUND_TRUTH_BYTES,
   MAX_REVIEW_REJECT_RETRIES,
+  pruneGraduatedUnbaselinedTests,
+  recordUnbaselinedTestEdits,
   verifyActiveExecStubsOnDisk
 } from "./integrity-guard.mjs";
 import {
@@ -3005,16 +3008,24 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       cwd,
       wsRoots
     );
-    const allowWithBaseline = (reasonCode) =>
-      baselineCapture.changed
-        ? {
-            decision: "allow",
-            reason: "",
-            reasonCode,
-            nextState: { ...prevState, turnStubBaselines: baselineCapture.baselines },
-            stateChanged: true
-          }
-        : { decision: "allow", reason: "", reasonCode };
+    const allowWithBaseline = (reasonCode, unbaselinedUpdate = null) => {
+      const nextStubsChanged = baselineCapture.changed;
+      const nextUnbaselinedChanged = Boolean(unbaselinedUpdate?.changed);
+      if (nextStubsChanged || nextUnbaselinedChanged) {
+        return {
+          decision: "allow",
+          reason: "",
+          reasonCode,
+          nextState: {
+            ...prevState,
+            ...(nextStubsChanged ? { turnStubBaselines: baselineCapture.baselines } : {}),
+            ...(nextUnbaselinedChanged ? { sessionUnbaselinedTests: unbaselinedUpdate.map } : {})
+          },
+          stateChanged: true
+        };
+      }
+      return { decision: "allow", reason: "", reasonCode };
+    };
 
     if (userAllowedTestEdit) {
       return allowWithBaseline("edit_exempt");
@@ -3058,13 +3069,43 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       };
     }
 
+    // Reconcile once if we need either unbaselined test graduation or red-phase lock check.
+    const hasPrevUnbaselined = Boolean(
+      prevState.sessionUnbaselinedTests && Object.keys(prevState.sessionUnbaselinedTests).length > 0
+    );
+    const rawGuardedExistingTests = integrity.existingTestFiles.filter((f) => !f.strictlyAdditiveSafe);
+    let resolvedEvents = null;
+    if (hasPrevUnbaselined || rawGuardedExistingTests.length > 0) {
+      resolvedEvents = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps).resolvedEvents;
+    }
+    const activeUnbaselined = hasPrevUnbaselined
+      ? pruneGraduatedUnbaselinedTests(prevState.sessionUnbaselinedTests, resolvedEvents || [], wsRoots)
+      : {};
+    const prunedChanged =
+      hasPrevUnbaselined &&
+      JSON.stringify(activeUnbaselined) !== JSON.stringify(prevState.sessionUnbaselinedTests || {});
+
+    // Exempt test edits targeting only unbaselined session-created test files or newly-added test blocks
+    // (before any passing verification in that repo/scope has baselined them).
+    const updatedBlocksByKey = new Map();
+    const guardedExistingTests = [];
+    for (const f of rawGuardedExistingTests) {
+      const entryState = activeUnbaselined[f.key];
+      const cov = entryState ? isTestEditCoveredByUnbaselined(f, entryState) : { covered: false, updatedBlocks: null };
+      if (cov.covered) {
+        if (Array.isArray(cov.updatedBlocks)) {
+          updatedBlocksByKey.set(f.key, cov.updatedBlocks);
+        }
+      } else {
+        guardedExistingTests.push(f);
+      }
+    }
+
     // Red-phase existing test file lock (A1): if unresolved verify failure exists in the same repo/scope,
-    // any non-strictly-additive edit to an existing test file requires user confirmation with change fingerprint.
-    const guardedExistingTests = integrity.existingTestFiles.filter((f) => !f.strictlyAdditiveSafe);
+    // any non-strictly-additive edit to a baselined existing test file requires user confirmation with change fingerprint.
     if (guardedExistingTests.length > 0) {
-      const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
       const metrics = analyzeEventMetrics(
-        resolvedEvents,
+        resolvedEvents || [],
         prevState.lastTurnStartTs > 0 ? prevState.lastTurnStartTs - 1000 : 0
       );
       const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
@@ -3072,7 +3113,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       let hasGateFail = false;
       if (effectiveDeliveryGate && prevState.deliveryGate) {
         const gs = evaluateDeliveryGateStatus(
-          advanceDeliveryGate(prevState.deliveryGate, resolvedEvents, effSettings.deliveryTestCommand),
+          advanceDeliveryGate(prevState.deliveryGate, resolvedEvents || [], effSettings.deliveryTestCommand),
           effSettings.deliveryTestCommand
         );
         hasGateFail = gs.failedChecks.length > 0;
@@ -3086,8 +3127,9 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       const hasFallbackVerifyFail = metrics.consecutiveCmdFailures > 0 && metrics.lastFailureIsVerify;
       if (hasFallbackVerifyFail && failureDirs.length === 0) {
         let latestFailDir = "";
-        for (let i = resolvedEvents.length - 1; i >= 0; i--) {
-          const ev = resolvedEvents[i];
+        const evList = resolvedEvents || [];
+        for (let i = evList.length - 1; i >= 0; i--) {
+          const ev = evList[i];
           if (ev?.kind === "cmd" && ev.failed && ev.isVerify) {
             latestFailDir = nonEmptyString(ev.runDir);
             break;
@@ -3112,7 +3154,18 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
         };
       }
     }
-    return allowWithBaseline("edit_integrity_ok");
+
+    const preToolStepIdx = parseNonNegInt(payload.stepIdx ?? payload.step_idx);
+    const recordedUnbaselined = recordUnbaselinedTestEdits(activeUnbaselined, integrity, {
+      stepIdx: preToolStepIdx,
+      nowMs: options.nowMs ?? Date.now(),
+      workspaceRoots: wsRoots,
+      updatedBlocksByKey
+    });
+    return allowWithBaseline("edit_integrity_ok", {
+      map: recordedUnbaselined.map,
+      changed: prunedChanged || recordedUnbaselined.changed
+    });
   }
 
   return { decision: "allow", reason: "", reasonCode: "non_target_tool" };

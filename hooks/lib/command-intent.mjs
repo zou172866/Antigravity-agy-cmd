@@ -54,6 +54,7 @@ const PS_OK_TERM =
   "(?:\\$LASTEXITCODE\\s*-eq\\s*0|0\\s*-eq\\s*\\$LASTEXITCODE|\\$\\?|\\$\\?\\s*-eq\\s*\\$true|\\$true\\s*-eq\\s*\\$\\?)";
 const PS_OK_COND_RE = new RegExp(`^\\s*${PS_OK_TERM}(?:\\s+-and\\s+${PS_OK_TERM})*\\s*$`, "i");
 const PS_CONTROL_FLOW_START_RE = /^(?:if|elseif|else|try|catch|finally|for|foreach|while|do|switch)\b/i;
+const PS_PRINT_CMD_HEAD_RE = /^(?:Write-Output|Write-Host|echo)\b/i;
 
 const READ_ONLY_MUTATING_HINT_RE =
   /(?:\b(?:Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|New-Item|Rename-Item|Clear-Content|Clear-Item|Set-ItemProperty|Remove-ItemProperty|Invoke-Expression|iex|Invoke-WebRequest|Invoke-RestMethod|Start-Process|Stop-Process|rm|mv|cp|mkdir|rmdir|touch|chmod|chown|tee|curl|wget|patch)\b|\bsed\s+-i\b|\bperl\s+-[a-z]*p[a-z]*i\b|\bgit\s+(?:apply|checkout|restore|reset|cherry-pick|revert|commit|push|pull|merge|rebase|clean|add|stash|mv|rm)\b)/i;
@@ -319,6 +320,10 @@ export function isReadOnlyInspectCommand(cmdStr) {
   if (typeof cmdStr !== "string" || !cmdStr.trim()) return false;
   const unquoted = stripQuotedShellArgs(cmdStr);
   if (/[`]|\$\(|\|\|/.test(unquoted)) return false;
+  // PowerShell grouping `(...)` can execute arbitrary subcommands (e.g. `echo (npm test)`) while returning exit 0
+  if (/[()]/.test(unquoted) && (VERIFY_UNQUOTED_TOKEN_RE.test(unquoted) || VERIFY_SCRIPT_EXEC_RE.test(unquoted))) {
+    return false;
+  }
   if (hasUnsafeOutputRedirect(unquoted)) return false;
   if (READ_ONLY_MUTATING_HINT_RE.test(unquoted)) return false;
   // Reject standalone background `&` (keep `&&`, `2>&1`, `>&2`)
@@ -564,6 +569,76 @@ function isSafePsFailFastBody(body) {
   return true;
 }
 
+function isPurePsPrintStmt(seg) {
+  const s = String(seg || "").trim();
+  if (!s || !PS_PRINT_CMD_HEAD_RE.test(s)) return false;
+  const unquoted = stripQuotedShellArgs(s);
+  if (!PS_PRINT_CMD_HEAD_RE.test(unquoted.trim())) return false;
+  // Reject any redirection, pipeline, logical operator, subexpression/grouping, or chained statement
+  if (/[<>|&;`(){}]|\$\(/.test(unquoted)) return false;
+  return true;
+}
+
+function parsePsCapturedFailGuard(seg, capturedRcVars) {
+  if (!(capturedRcVars instanceof Set) || capturedRcVars.size === 0) return null;
+  const blk = parsePsIfBlock(seg);
+  if (!blk || !blk.cond || !blk.body) return null;
+  // Condition must be a pure `-or` disjunction of `$var -ne 0` / `0 -ne $var` (no `-and`!)
+  const terms = blk.cond.split(/\s+-or\s+/i).map((t) => t.trim()).filter(Boolean);
+  if (terms.length === 0) return null;
+  const checkedVars = new Set();
+  let checksLastExitCode = false;
+  for (const term of terms) {
+    const clean = term.replace(/^\(\s*([\s\S]+?)\s*\)$/, "$1").trim();
+    const m1 = /^\$([A-Za-z_]\w*)\s*-ne\s*0$/i.exec(clean);
+    const m2 = /^0\s*-ne\s*\$([A-Za-z_]\w*)$/i.exec(clean);
+    const m = m1 || m2;
+    if (!m) return null;
+    const varName = m[1].toLowerCase();
+    if (varName === "lastexitcode") {
+      checksLastExitCode = true;
+    } else {
+      checkedVars.add(varName);
+    }
+  }
+  // Every previously captured exit-code variable MUST be checked in this disjunction
+  for (const v of capturedRcVars) {
+    if (!checkedVars.has(v)) return null;
+  }
+  // Reject unknown/uninitialized variables so a guard cannot check an unrelated var
+  for (const v of checkedVars) {
+    if (!capturedRcVars.has(v)) return null;
+  }
+
+  const split = splitTopLevelByDelims(blk.body.trim(), { splitNewline: true });
+  if (!split.ok || !split.items) return null;
+  const stmts = [];
+  for (const it of split.items) {
+    if (it.sepAfter === "&&") return null;
+    const text = it.text.trim();
+    if (!text) continue;
+    stmts.push(text);
+  }
+  if (stmts.length === 0) return null;
+  const last = stmts[stmts.length - 1];
+  for (let i = 0; i < stmts.length - 1; i++) {
+    if (!POP_DIR_SEGMENT_RE.test(stmts[i])) return null;
+  }
+
+  // Multi-variable disjunction MUST exit with a non-zero literal (exiting `$rc1` could be 0 when `$rc2` failed!).
+  // Single-variable disjunction (with no `$LASTEXITCODE` mix) may exit non-zero literal or that exact variable.
+  if (PS_EXIT_NONZERO_RE.test(last)) {
+    return { checksLastExitCode, checkedVars };
+  }
+  if (!checksLastExitCode && checkedVars.size === 1) {
+    const exitVar = PS_EXIT_VAR_RE.exec(last);
+    if (exitVar && checkedVars.has(exitVar[1].toLowerCase())) {
+      return { checksLastExitCode: false, checkedVars };
+    }
+  }
+  return null;
+}
+
 function matchPsExitPreservingTail(items, startIdx) {
   if (!Array.isArray(items) || startIdx < 0 || startIdx >= items.length) return false;
   const rem = items.slice(startIdx);
@@ -578,7 +653,7 @@ function matchPsExitPreservingTail(items, startIdx) {
     const exitVar = PS_EXIT_VAR_RE.exec(lastText);
     if (!exitVar || exitVar[1].toLowerCase() !== saveMatch[1].toLowerCase()) return false;
     for (let i = 1; i < rem.length - 1; i++) {
-      if (!POP_DIR_SEGMENT_RE.test(rem[i].text)) return false;
+      if (!POP_DIR_SEGMENT_RE.test(rem[i].text) && !isPurePsPrintStmt(rem[i].text)) return false;
     }
     return true;
   }
@@ -774,7 +849,9 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
   const parts = [];
   let hasExecCommand = false;
   let lastWasFailFastGuard = false;
+  let pendingUncapturedExec = false;
   let endedWithExit = false;
+  const capturedRcVars = new Set();
   const pushPart = (p) => {
     parts.push(p);
     return parts.length <= maxParts;
@@ -791,14 +868,23 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
     const nextSeg = i + 1 < items.length ? items[i + 1].text : "";
 
     if (CD_SEGMENT_RE.test(seg)) {
+      if (pendingUncapturedExec) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "前序命令缺少失败短路守卫或退出码保存，目录切换可能掩盖失败退出码"
+        };
+      }
       if (!pushPart(seg)) return tooManySegmentsErr();
       continue;
     }
 
     if (POP_DIR_SEGMENT_RE.test(seg)) {
-      if (hasExecCommand && !lastWasFailFastGuard) {
-        if (matchPsExitPreservingTail(items, i)) {
+      if (pendingUncapturedExec) {
+        if (capturedRcVars.size === 0 && matchPsExitPreservingTail(items, i)) {
           endedWithExit = true;
+          pendingUncapturedExec = false;
           break;
         }
         return {
@@ -808,14 +894,87 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
           error: "Pop-Location/popd 缺少失败短路守卫或退出码透传，可能掩盖前序失败退出码"
         };
       }
-      if (matchPsExitPreservingTail(items, i)) {
+      if (capturedRcVars.size === 0 && matchPsExitPreservingTail(items, i)) {
         endedWithExit = true;
         break;
+      }
+      // Single captured rc var terminated by `[Pop-Location;]+ exit $rc`
+      if (
+        capturedRcVars.size === 1 &&
+        i + 1 < items.length &&
+        items.slice(i, -1).every((it) => it.sepAfter === ";" && (POP_DIR_SEGMENT_RE.test(it.text) || isPurePsPrintStmt(it.text))) &&
+        items[items.length - 1].sepAfter === ""
+      ) {
+        const exitVar = PS_EXIT_VAR_RE.exec(items[items.length - 1].text);
+        if (exitVar && capturedRcVars.has(exitVar[1].toLowerCase())) {
+          capturedRcVars.clear();
+          endedWithExit = true;
+          break;
+        }
       }
       const hasSubsequentNonPop = items.slice(i + 1).some((it) => !POP_DIR_SEGMENT_RE.test(it.text));
       if (hasSubsequentNonPop && !pushPart(seg)) {
         return tooManySegmentsErr();
       }
+      continue;
+    }
+
+    const saveMatch = PS_SAVE_EXIT_RE.exec(seg);
+    if (saveMatch && saveMatch[1].toLowerCase() !== "lastexitcode") {
+      if (!pendingUncapturedExec || sepAfter === "&&") {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell 退出码保存变量位置不合法"
+        };
+      }
+      const varKey = saveMatch[1].toLowerCase();
+      if (capturedRcVars.has(varKey)) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell 退出码保存变量重复覆盖前序退出码"
+        };
+      }
+      if (capturedRcVars.size === 0 && matchPsExitPreservingTail(items, i)) {
+        endedWithExit = true;
+        pendingUncapturedExec = false;
+        break;
+      }
+      capturedRcVars.add(varKey);
+      pendingUncapturedExec = false;
+      lastWasFailFastGuard = false;
+      continue;
+    }
+
+    if (PS_PRINT_CMD_HEAD_RE.test(seg)) {
+      if (!isPurePsPrintStmt(seg)) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "打印语句包含子表达式、重定向或管道，可能掩盖前序或内嵌命令退出码"
+        };
+      }
+      if (pendingUncapturedExec || sepAfter === "&&") {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "命令后存在无守卫的打印语句，可能掩盖失败退出码"
+        };
+      }
+      if (hasExecCommand && capturedRcVars.size === 0 && !lastWasFailFastGuard) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "命令后存在无守卫的打印语句，可能掩盖失败退出码"
+        };
+      }
+      // Pure banner/status output before first exec, after fail-fast guard, or between rc-captured checks
       continue;
     }
 
@@ -829,12 +988,32 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
         };
       }
       lastWasFailFastGuard = true;
+      pendingUncapturedExec = false;
+      continue;
+    }
+
+    const capturedGuard = parsePsCapturedFailGuard(seg, capturedRcVars);
+    if (capturedGuard) {
+      if (sepAfter === "&&" || (pendingUncapturedExec && !capturedGuard.checksLastExitCode)) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell 退出码聚合守卫漏检未捕获命令的退出码"
+        };
+      }
+      capturedRcVars.clear();
+      pendingUncapturedExec = false;
+      lastWasFailFastGuard = true;
+      if (sepAfter === "") {
+        endedWithExit = true;
+      }
       continue;
     }
 
     const okBlk = matchPsSuccessBlock(seg);
     if (okBlk) {
-      if (!hasExecCommand || sepAfter === "&&") {
+      if (!hasExecCommand || sepAfter === "&&" || capturedRcVars.size > 0) {
         return {
           ok: false,
           parts: null,
@@ -870,6 +1049,7 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
         if (!pushPart(p)) return tooManySegmentsErr();
       }
       lastWasFailFastGuard = false;
+      pendingUncapturedExec = !okFollowedByExitTail;
       if (okFollowedByExitTail) {
         endedWithExit = true;
         break;
@@ -879,12 +1059,12 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
 
     const tryFin = parsePsTryFinallyBlock(seg);
     if (tryFin) {
-      if (sepAfter === "&&") {
+      if (sepAfter === "&&" || capturedRcVars.size > 0) {
         return {
           ok: false,
           parts: null,
           errorCode: "unsupported_syntax",
-          error: "PowerShell try/finally 块不支持与 && 混用"
+          error: "PowerShell try/finally 块不支持与 && 或聚合退出码混用"
         };
       }
       const hasExitTail = sepAfter === ";" && matchPsExitPreservingTail(items, i + 1);
@@ -912,6 +1092,7 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
       if (hasExitTail) {
         endedWithExit = true;
         lastWasFailFastGuard = false;
+        pendingUncapturedExec = false;
         break;
       }
       if (sepAfter === ";") {
@@ -930,10 +1111,12 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
           }
         }
         lastWasFailFastGuard = true;
+        pendingUncapturedExec = false;
         continue;
       }
       endedWithExit = Boolean(inner.endedWithExit);
       lastWasFailFastGuard = Boolean(inner.endedWithFailFastGuard);
+      pendingUncapturedExec = !endedWithExit && !lastWasFailFastGuard;
       continue;
     }
 
@@ -948,14 +1131,26 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
 
     if (!pushPart(seg)) return tooManySegmentsErr();
     hasExecCommand = true;
-    lastWasFailFastGuard = false;
+    lastWasFailFastGuard = sepAfter === "&&";
+    pendingUncapturedExec = sepAfter !== "&&";
 
     if (sepAfter === ";") {
-      if (matchPsExitPreservingTail(items, i + 1)) {
+      if (capturedRcVars.size === 0 && matchPsExitPreservingTail(items, i + 1)) {
         endedWithExit = true;
+        pendingUncapturedExec = false;
         break;
       }
-      if (!nextSeg || (!matchPsFailFastGuard(nextSeg) && !matchPsSuccessBlock(nextSeg))) {
+      const nextIsSave = Boolean(nextSeg && PS_SAVE_EXIT_RE.test(nextSeg) && !/^\$lastexitcode\s*=/i.test(nextSeg));
+      const nextIsAggregateGuardWithLast = Boolean(
+        nextSeg && capturedRcVars.size > 0 && parsePsCapturedFailGuard(nextSeg, capturedRcVars)?.checksLastExitCode
+      );
+      if (
+        !nextSeg ||
+        (!matchPsFailFastGuard(nextSeg) &&
+          !matchPsSuccessBlock(nextSeg) &&
+          !nextIsSave &&
+          !nextIsAggregateGuardWithLast)
+      ) {
         return {
           ok: false,
           parts: null,
@@ -964,6 +1159,15 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
         };
       }
     }
+  }
+
+  if (capturedRcVars.size > 0) {
+    return {
+      ok: false,
+      parts: null,
+      errorCode: "unsupported_syntax",
+      error: "PowerShell 捕获的退出码变量未在末尾校验并透传非零退出码"
+    };
   }
 
   if (_depth === 0) {

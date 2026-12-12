@@ -109,6 +109,7 @@ export function createDefaultState() {
     turnAllowTestWeakening: false,
     turnAllowStubPlaceholder: false,
     turnStubBaselines: {},
+    sessionUnbaselinedTests: {},
     stubNudgeCount: 0,
     zeroEditNudged: false,
     preToolInjectedCallIds: [],

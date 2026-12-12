@@ -478,6 +478,136 @@ function extractCommandDirFlag(rawCmd) {
   return "";
 }
 
+const DIRECT_TEST_RUNNER_RE =
+  /^(?:(?:node|tsx)(?:\.exe|\.cmd)?\s+(?:[^\s;&|]+\s+)*--test\b|(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+(?:--yes\s+|-y\s+)?(?:vitest|jest|mocha|ava|playwright|cypress)(?:\.cmd|\.exe)?\b|(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest\b|uv(?:\.exe)?\s+run\s+(?:pytest|python3?\s+-m\s+pytest)\b|(?:bun|deno)(?:\.exe)?\s+test\b|(?:vitest|jest|pytest|mocha|ava|playwright|cypress|rspec|phpunit)(?:\.cmd|\.exe)?\b)/i;
+
+const RUNNER_VALUE_FLAGS = new Set([
+  "-k",
+  "-t",
+  "-g",
+  "-m",
+  "-c",
+  "-n",
+  "-o",
+  "-r",
+  "-p",
+  "--config",
+  "--test-name-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-concurrency",
+  "--test-shard",
+  "--grep",
+  "--filter",
+  "--project",
+  "--reporter",
+  "--max-workers",
+  "--tb",
+  "--rootdir",
+  "--import",
+  "--require",
+  "--loader",
+  "--conditions",
+  "--env-file",
+  "--tsconfig"
+]);
+
+function tokenizeShellArgsSimple(cmd) {
+  const out = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(cmd)) !== null) {
+    const tok = m[1] ?? m[2] ?? m[3] ?? "";
+    if (tok) out.push(tok);
+  }
+  return out;
+}
+
+/**
+ * When a direct test runner (`node --test`, `pytest`, `vitest`, `jest`, etc.) is invoked
+ * from a multi-repo workspace root with explicit test file/directory arguments that ALL
+ * resolve inside the exact same subrepo/package directory, infer that package directory
+ * as the verification scope so a subsequent full-suite pass (`npm --prefix <pkg> test`)
+ * cleanly clears the earlier failure (and red-phase locks stay scoped to that subrepo).
+ */
+function inferTargetPackageDirFromCommandArgs(rawCmd, baseDir, roots = []) {
+  const cleaned = stripTrailingStderrRedirect(stripLeadingCdAndRedirect(String(rawCmd || ""))).trim();
+  if (!cleaned || !baseDir || !DIRECT_TEST_RUNNER_RE.test(cleaned)) return "";
+  const tokens = tokenizeShellArgsSimple(cleaned);
+  if (tokens.length < 2) return "";
+
+  // Skip leading runner + subcommand words (`node --test`, `npx vitest run`, `python -m pytest`, `uv run pytest`, `bun test`, etc.)
+  let startIdx = 1;
+  const head = tokens[0].replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+  if (head === "node" || head === "tsx") {
+    const testFlagIdx = tokens.findIndex((t, idx) => idx > 0 && t === "--test");
+    if (testFlagIdx < 0) return "";
+    startIdx = testFlagIdx + 1;
+  } else if (head === "npx" || head === "pnpx" || head === "bunx") {
+    while (startIdx < tokens.length && (tokens[startIdx] === "--yes" || tokens[startIdx] === "-y")) startIdx += 1;
+    startIdx += 1; // runner name
+    if (startIdx < tokens.length && /^(?:run|test)$/i.test(tokens[startIdx])) startIdx += 1;
+  } else if (head === "python" || head === "python3" || head === "py") {
+    const mIdx = tokens.findIndex((t, idx) => idx > 0 && t === "-m");
+    if (mIdx < 0 || mIdx + 1 >= tokens.length) return "";
+    startIdx = mIdx + 2;
+  } else if (head === "uv") {
+    const pIdx = tokens.findIndex((t, idx) => idx > 0 && /^pytest$/i.test(t));
+    if (pIdx < 0) return "";
+    startIdx = pIdx + 1;
+  } else if (head === "bun" || head === "deno") {
+    startIdx = 2; // skip `test`
+  } else if (startIdx < tokens.length && /^(?:run|test)$/i.test(tokens[startIdx])) {
+    startIdx += 1;
+  }
+
+  const findRoot = (f) =>
+    roots.filter((r) => inside(r, f)).sort((a, b) => b.length - a.length)[0] ||
+    (inside(baseDir, f) ? baseDir : "");
+
+  const scopeByKey = new Map();
+  let pathArgCount = 0;
+
+  for (let i = startIdx; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (tok === "--") continue;
+    if (tok.startsWith("-")) {
+      const lower = tok.toLowerCase();
+      if (!lower.includes("=") && RUNNER_VALUE_FLAGS.has(lower)) {
+        i += 1;
+      }
+      continue;
+    }
+    // Strip pytest nodeid (`file.py::TestCls::test_fn`) or line suffix (`file.spec.ts:42`)
+    let cand = tok;
+    const nodeIdIdx = cand.indexOf("::");
+    if (nodeIdIdx >= 0) cand = cand.slice(0, nodeIdIdx);
+    cand = cand.replace(/:\d+(?::\d+)?$/, "");
+    if (!cand || /[*?$%`<>|;]/.test(cand)) return "";
+    if (!/[\\/]/.test(cand) && !/\.(?:[cm]?[jt]sx?|py|rb|php|go|rs)$/i.test(cand)) {
+      continue;
+    }
+    const absTarget = location(cand, baseDir);
+    if (!absTarget) return "";
+    const root = findRoot(absTarget);
+    if (!root) return "";
+    let probeDir = path.dirname(absTarget);
+    try {
+      if (fs.existsSync(absTarget) && fs.statSync(absTarget).isDirectory()) {
+        probeDir = absTarget;
+      }
+    } catch {}
+    const pkg = detectDeliveryProject(probeDir, root);
+    if (!pkg?.scope) return "";
+    pathArgCount += 1;
+    scopeByKey.set(pathKey(pkg.scope), pkg.scope);
+    if (scopeByKey.size > 1) return "";
+  }
+
+  return pathArgCount > 0 && scopeByKey.size === 1 ? [...scopeByKey.values()][0] : "";
+}
+
 export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", workspaceRoots = []) {
   const roots = Array.isArray(workspaceRoots)
     ? workspaceRoots.map((r) => location(r)).filter(Boolean)
@@ -491,9 +621,20 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
       absDir = segs[0].runDir;
       effectiveSegRaw = segs[0].raw;
     } else if (segs.length > 1) {
-      const dirs = new Set(segs.map((s) => pathKey(s.runDir || "")).filter(Boolean));
-      if (dirs.size === 1 && segs[0]?.runDir) {
-        absDir = segs[0].runDir;
+      const resolvedSegDirs = segs
+        .map((s) => {
+          const base = s.runDir || absDir;
+          if (!base) return "";
+          if (s.raw && !extractCommandDirFlag(s.raw)) {
+            const inferred = inferTargetPackageDirFromCommandArgs(s.raw, base, roots);
+            if (inferred) return inferred;
+          }
+          return base;
+        })
+        .filter(Boolean);
+      const dirs = new Set(resolvedSegDirs.map((d) => pathKey(d)));
+      if (dirs.size === 1 && resolvedSegDirs[0]) {
+        absDir = resolvedSegDirs[0];
       }
     } else {
       const peeled = peelLeadingCdSegments(rawCmd, absDir);
@@ -503,11 +644,21 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
       }
     }
   }
+  let hasExplicitDirFlag = false;
   if (effectiveSegRaw && absDir) {
     const flagDir = extractCommandDirFlag(effectiveSegRaw);
     if (flagDir) {
       const resolvedFlagDir = location(flagDir, absDir);
-      if (resolvedFlagDir) absDir = resolvedFlagDir;
+      if (resolvedFlagDir) {
+        absDir = resolvedFlagDir;
+        hasExplicitDirFlag = true;
+      }
+    }
+  }
+  if (effectiveSegRaw && absDir && !hasExplicitDirFlag) {
+    const inferredFromArgs = inferTargetPackageDirFromCommandArgs(effectiveSegRaw, absDir, roots);
+    if (inferredFromArgs) {
+      return inferredFromArgs;
     }
   }
   if (absDir) {
@@ -921,7 +1072,7 @@ export function extractVerifyScopes(
       );
       if (!hasVerifyCommand(seg.raw) && !matchesCustom) continue;
       const pkgDir = seg.runDir
-        ? resolveCommandPackageDir("", seg.runDir, baseCwd, roots) || seg.runDir
+        ? resolveCommandPackageDir(seg.raw, seg.runDir, baseCwd, roots) || seg.runDir
         : "";
       const fg = Boolean(detectFakeGreenTestCommand(seg.raw));
       const sub = Boolean(isFilteredTestSubsetCommand(seg.raw));

@@ -18155,3 +18155,632 @@ test("test_weakening_guard red-team: unconditional skips, 0-assert new files, co
   assert.equal(redAppendCond.decision, "force_ask");
   assert.equal(redAppendCond.reasonCode, "red_phase_test_lock");
 });
+
+test("Sessions a861aa42 & 87c290b2 #1: PowerShell multi-check $rcN exit aggregation + Write-Output banners vs fake-green anti-bypass", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-ps-rc-agg-"));
+  const pkgDir = path.join(tmpRoot, "agy-dart");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "agy-dart", scripts: { test: "node --test" } }), "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+
+  // 1. Exact a861aa42 L165 repro & valid PowerShell exit-code-aggregating variants -> ALLOW
+  const exactL165 =
+    `Set-Location ${pkgDir}; Write-Output "=== verify:pkg ==="; npm run verify:pkg; $rc1=$LASTEXITCODE; ` +
+    `Write-Output "=== brief:check ==="; npm run brief:check; $rc2=$LASTEXITCODE; ` +
+    `Write-Output "=== prefix:budget ==="; npm run prefix:budget; $rc3=$LASTEXITCODE; ` +
+    `Write-Output "=== cache-audit ==="; node scripts/cache-audit.mjs --workspace . --no-live; $rc4=$LASTEXITCODE; ` +
+    `Write-Output "CODES: $rc1 $rc2 $rc3 $rc4"; if ($rc1 -ne 0 -or $rc2 -ne 0 -or $rc3 -ne 0 -or $rc4 -ne 0) { exit 1 }`;
+
+  const validAggCmds = [
+    exactL165,
+    `Push-Location ${pkgDir}; Write-Output "=== a ==="; npm run verify:pkg; $rc1=$LASTEXITCODE; Write-Output "=== b ==="; npm run brief:check; $rc2=$LASTEXITCODE; Pop-Location; if ($rc1 -ne 0 -or $rc2 -ne 0) { exit 1 }`,
+    `Push-Location ${pkgDir}; npm test; $rc=$LASTEXITCODE; Write-Output "RC=$rc"; Pop-Location; exit $rc`,
+    `Set-Location ${pkgDir}; Write-Output "=== a ==="; npm run verify:pkg; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; Write-Output "=== b ==="; npm run brief:check`,
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; if ($rc1 -ne 0 -or $LASTEXITCODE -ne 0) { exit 1 }`,
+    `npm test; $rc1=$LASTEXITCODE; if ($rc1 -ne 0) { exit $rc1 }`
+  ];
+  for (const cmd of validAggCmds) {
+    assert.equal(detectHardFakeGreenCommand(cmd), null, `hard fake-green must allow strict PS aggregation: ${cmd}`);
+    assert.equal(detectFakeGreenTestCommand(cmd), null, `fake-green must allow strict PS aggregation: ${cmd}`);
+    const pre = evaluatePreToolUse(
+      { cwd: tmpRoot, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: cmd } } },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+    assert.equal(pre.decision, "allow", `PreToolUse must allow strict PS aggregation: ${cmd}`);
+  }
+
+  const parsedL165 = parseStrictAndChain(exactL165, { allowPowerShellFailFast: true });
+  assert.equal(parsedL165.ok, true);
+  assert.deepEqual(parsedL165.parts, [
+    `Set-Location ${pkgDir}`,
+    "npm run verify:pkg",
+    "npm run brief:check",
+    "npm run prefix:budget",
+    "node scripts/cache-audit.mjs --workspace . --no-live"
+  ]);
+
+  // 2. Adversarial / exit-masking PowerShell forms MUST STAY DENIED / REJECTED
+  const unsafeAggCmds = [
+    // Missing final exit guard after saving $rc1
+    `Set-Location ${pkgDir}; npm run verify:pkg; $rc1=$LASTEXITCODE; Write-Output "CODES: $rc1"`,
+    // Omitted $rc2 in final guard
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; $rc2=$LASTEXITCODE; Write-Output "CODES"; if ($rc1 -ne 0) { exit 1 }`,
+    // Used -and instead of -or
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; $rc2=$LASTEXITCODE; Write-Output "CODES"; if ($rc1 -ne 0 -and $rc2 -ne 0) { exit 1 }`,
+    // Multi-var guard exiting $rc1 (could be 0 when $rc2 failed!)
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; $rc2=$LASTEXITCODE; Write-Output "CODES"; if ($rc1 -ne 0 -or $rc2 -ne 0) { exit $rc1 }`,
+    // Reusing $rc1 overwrites earlier failure code
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; $rc1=$LASTEXITCODE; Write-Output "CODES"; if ($rc1 -ne 0) { exit 1 }`,
+    // Uncaptured 2nd verify command ignored by final guard
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; npm run brief:check; Write-Output "CODES"; if ($rc1 -ne 0) { exit 1 }`,
+    // Clobbering $rc1 to 0 before guard
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; $rc1=0; Write-Output "CODES"; if ($rc1 -ne 0) { exit 1 }`,
+    // Grouping / subexpression in Write-Output or echo masks exit code
+    `Write-Output (npm test)`,
+    `Write-Output $(npm test)`,
+    `echo (npm test)`,
+    // exit 0 inside final guard
+    `npm run verify:pkg; $rc1=$LASTEXITCODE; Write-Output "ok"; if ($rc1 -ne 0) { exit 0 }`,
+    // Bare Write-Output after verify without guard
+    `npm test; Write-Output "done"`
+  ];
+  for (const cmd of unsafeAggCmds) {
+    assert.equal(
+      parseStrictAndChain(cmd, { allowPowerShellFailFast: true }).ok,
+      false,
+      `parseStrictAndChain(PS) must reject unsafe cmd: ${cmd}`
+    );
+    assert.ok(
+      detectFakeGreenTestCommand(cmd),
+      `detectFakeGreenTestCommand must flag unsafe cmd: ${cmd}`
+    );
+    const pre = evaluatePreToolUse(
+      { cwd: tmpRoot, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: cmd } } },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+    assert.equal(pre.decision, "deny", `PreToolUse must deny unsafe fake-green cmd: ${cmd}`);
+    assert.equal(pre.reasonCode, "fake_green_command_denied");
+  }
+
+  // Intra-statement hard fake-green flag inside an otherwise structurally valid $rc1 chain STILL denied
+  const intraFakeGreenAgg = `npm test --passWithNoTests; $rc1=$LASTEXITCODE; Write-Output "ok"; if ($rc1 -ne 0) { exit 1 }`;
+  assert.ok(detectHardFakeGreenCommand(intraFakeGreenAgg));
+  assert.ok(detectFakeGreenTestCommand(intraFakeGreenAgg));
+  const preIntra = evaluatePreToolUse(
+    { cwd: tmpRoot, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: intraFakeGreenAgg } } },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(preIntra.decision, "deny");
+  assert.equal(preIntra.reasonCode, "fake_green_command_denied");
+});
+
+test("Sessions a861aa42 & 87c290b2 #2: explicit test-file args infer single subrepo runDir so full-suite --prefix clears Stop; cross-repo & pre-tool denials stay isolated", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-arg-rundir-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  const pkgA = path.join(wsRoot, "agy-dart");
+  const pkgB = path.join(wsRoot, "agy-cmd");
+  fs.mkdirSync(path.join(pkgA, "tests"), { recursive: true });
+  fs.mkdirSync(path.join(pkgB, "test"), { recursive: true });
+  fs.writeFileSync(path.join(pkgA, "package.json"), JSON.stringify({ name: "agy-dart", scripts: { test: "node --test tests/*.test.mjs" } }), "utf8");
+  fs.writeFileSync(path.join(pkgB, "package.json"), JSON.stringify({ name: "agy-cmd", scripts: { test: "node --test test/*.test.mjs" } }), "utf8");
+  const testA1 = path.join(pkgA, "tests", "issue33.test.mjs");
+  const testA2 = path.join(pkgA, "tests", "v1.2-cli-crusher.test.mjs");
+  const testB1 = path.join(pkgB, "test", "hooks.test.mjs");
+  fs.writeFileSync(testA1, 'import assert from "node:assert/strict";\nassert.equal(1, 1);\n', "utf8");
+  fs.writeFileSync(testA2, 'import assert from "node:assert/strict";\nassert.equal(2, 2);\n', "utf8");
+  fs.writeFileSync(testB1, 'import assert from "node:assert/strict";\nassert.equal(3, 3);\n', "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { autoRetryMode: "count", autoRetryMax: 3, autoRetryScope: "all_failures", integrityGuardEnabled: true };
+
+  // 1. Failing multi-file `node --test <pkgA>/tests/...` from wsRoot infers runDir = pkgA
+  const failEvs = classifyToolEvents(
+    {
+      stepIdx: 144,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `node --test ${testA1} ${testA2}` } },
+      toolResponse: "Command exited with code 1.\n✖ test 6 failed"
+    },
+    1000
+  );
+  assert.equal(failEvs.length, 1);
+  assert.equal(pathKey(failEvs[0].runDir), pathKey(pkgA));
+  assert.equal(pathKey(failEvs[0].verifyScopes[0].d), pathKey(pkgA));
+
+  // Unrelated pkgB test edit is NOT locked by pkgA failure!
+  const editB = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修 agy-dart",
+      toolCall: { name: "edit_file", args: { Path: testB1, Target: "assert.equal(3, 3);", Replacement: "assert.equal(3, 4);" } }
+    },
+    failEvs,
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 },
+    { settings }
+  );
+  assert.equal(editB.decision, "allow", "pkgA explicit-arg test failure must not lock unrelated pkgB");
+
+  // 2. Full-suite `npm --prefix <pkgA> test` passing clears earlier `node --test <pkgA>/tests/...` failure -> Stop ALLOW
+  const passEvs = classifyToolEvents(
+    {
+      stepIdx: 175,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `npm --prefix ${pkgA} test` } },
+      toolResponse: "Command exited with code 0.\nℹ tests 999\nℹ pass 999\nℹ fail 0"
+    },
+    2000
+  );
+  const stopAfterFull = evaluateStop(
+    { cwd: wsRoot, workspacePaths: [wsRoot], fullyIdle: true, terminationReason: "NO_TOOL_CALL" },
+    [...failEvs, ...passEvs],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 },
+    { nowMs: 2100, settings }
+  );
+  assert.equal(stopAfterFull.decision, "allow", "full-suite npm --prefix <pkgA> test must clear node --test <pkgA>/tests/... failure");
+  assert.equal(stopAfterFull.reasonCode, "all_green_or_no_failure");
+  assert.equal(stopAfterFull.metrics.unresolvedVerifyFailures.length, 0);
+
+  // 3. Anti-bypass: cross-repo `node --test <pkgA>/... <pkgB>/...` does NOT collapse to pkgA
+  const crossFailEvs = classifyToolEvents(
+    {
+      stepIdx: 200,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `node --test ${testA1} ${testB1}` } },
+      toolResponse: "Command exited with code 1.\n✖ failed"
+    },
+    3000
+  );
+  assert.equal(pathKey(crossFailEvs[0].runDir), pathKey(wsRoot), "cross-repo test args must stay at workspace root");
+  const stopAfterPartialCross = evaluateStop(
+    { cwd: wsRoot, workspacePaths: [wsRoot], fullyIdle: true, terminationReason: "NO_TOOL_CALL" },
+    [...crossFailEvs, ...classifyToolEvents(
+      {
+        stepIdx: 205,
+        cwd: wsRoot,
+        workspacePaths: [wsRoot],
+        toolCall: { name: "run_command", args: { CommandLine: `npm --prefix ${pkgA} test` } },
+        toolResponse: "Command exited with code 0."
+      },
+      3500
+    )],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 2900 },
+    { nowMs: 3600, settings }
+  );
+  assert.equal(stopAfterPartialCross.decision, "continue", "passing only pkgA must NOT clear cross-repo failure covering pkgB");
+  assert.equal(stopAfterPartialCross.metrics.unresolvedVerifyFailures.length, 1);
+
+  // 4. PreToolUse-denied run_command never creates a ghost verify failure AND never clears a real failure
+  const deniedEvs = classifyToolEvents(
+    {
+      stepIdx: 210,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test; Write-Output ok" } },
+      toolResponse: { error: "tool call denied by pre-tool hook: [agy-cmd 防伪绿拦截] 测试命令包含掩盖失败退出码的伪绿写法" }
+    },
+    4000
+  );
+  assert.equal(deniedEvs.length, 0, "PreToolUse-denied command must not record a ghost failure event");
+});
+
+test("Sessions a861aa42 & 87c290b2 #3: unbaselined session-created test files & newly-added test blocks exempt from red_phase_test_lock until graduated; weakening & old-code tampering stay blocked", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-unbaselined-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  const pkgA = path.join(wsRoot, "agy-dart");
+  fs.mkdirSync(path.join(pkgA, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(pkgA, "package.json"), JSON.stringify({ name: "agy-dart", scripts: { test: "node --test tests/*.test.mjs" } }), "utf8");
+  const newTestFile = path.join(pkgA, "tests", "issue33-global-filters-and-gradle.test.mjs");
+  const existingTestFile = path.join(pkgA, "tests", "v1.2-property-fuzz.test.mjs");
+  const existingInitial = [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    "",
+    'test("old baseline test", () => {',
+    '  const tmpDir = createSharedHelperFixture("unique-baseline-arg");',
+    '  assert.equal(oldCompute(tmpDir), "baseline");',
+    "});",
+    "",
+    'test("Property 3", () => {',
+    '  const pieces = ["cd ", "npm test"];',
+    "  for (let i = 0; i < 300; i++) {",
+    "    assert.equal(typeof pieces[i % 2], \"string\");",
+    "  }",
+    "});",
+    ""
+  ].join("\n");
+  fs.writeFileSync(existingTestFile, existingInitial, "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+  let state = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const events = [];
+
+  // --- Part A: Brand-new test file (a861aa42 L136 -> L146/L150/L160 -> L163 graduation) ---
+  const createNewContent = [
+    'import test from "node:test";',
+    'import assert from "node:assert/strict";',
+    'test("6. gradle checkpoint", () => {',
+    '  assert.equal(lastBuild?.ruleId, "gradle");',
+    "  assert.equal(lastBuild?.passed, true);",
+    '  assert.equal(lastTest?.ruleId, "gradle");',
+    "  assert.equal(lastTest?.passed, false);",
+    "});",
+    ""
+  ].join("\n");
+  const preCreate = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 136,
+      lastUserInput: "实现 Issue #33",
+      toolCall: { name: "write_file", args: { Path: newTestFile, Content: createNewContent } }
+    },
+    events,
+    state,
+    { settings, nowMs: 1000 }
+  );
+  assert.equal(preCreate.decision, "allow");
+  assert.equal(preCreate.stateChanged, true);
+  state = preCreate.nextState;
+  fs.writeFileSync(newTestFile, createNewContent, "utf8");
+
+  // First test run fails (red phase!)
+  events.push({
+    ts: 1100,
+    stepIdx: 144,
+    kind: "cmd",
+    cmd: `node --test ${newTestFile}`,
+    runDir: pkgA,
+    verifyScopes: [{ d: pkgA, c: `node --test ${newTestFile}`, sub: 1 }],
+    isVerify: true,
+    isFilteredSubset: true,
+    failed: true,
+    terminal: true
+  });
+
+  // Fixing assertion schema on brand-new unbaselined file (assertions 4 -> 6) -> ALLOW!
+  const preFixNew = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 160,
+      lastUserInput: "实现 Issue #33",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: newTestFile,
+          Target: "  assert.equal(lastBuild?.passed, true);\n  assert.equal(lastTest?.ruleId, \"gradle\");\n  assert.equal(lastTest?.passed, false);",
+          Replacement: '  assert.equal(lastBuild?.ok, true);\n  assert.equal(lastBuild?.outcome, "pass");\n  assert.equal(lastTest?.ruleId, "gradle");\n  assert.equal(lastTest?.ok, false);\n  assert.equal(lastTest?.outcome, "fail");'
+        }
+      }
+    },
+    events,
+    state,
+    { settings, nowMs: 1200 }
+  );
+  assert.equal(preFixNew.decision, "allow", "non-weakening fix on unbaselined new test file must be allowed in red phase");
+
+  // Weakening (dropping assertions / adding .skip) on that SAME brand-new file STILL triggers test_weakening_guard!
+  const preWeakenNew = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 161,
+      lastUserInput: "实现 Issue #33",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: newTestFile,
+          Target: '  assert.equal(lastBuild?.passed, true);\n  assert.equal(lastTest?.passed, false);',
+          Replacement: "  // skipped"
+        }
+      }
+    },
+    events,
+    state,
+    { settings, nowMs: 1250 }
+  );
+  assert.equal(preWeakenNew.decision, "force_ask");
+  assert.equal(preWeakenNew.reasonCode, "test_weakening_guard");
+
+  // Once the new test file PASSES, it graduates and is NOW locked during any subsequent red phase!
+  events.push({
+    ts: 1500,
+    stepIdx: 163,
+    kind: "cmd",
+    cmd: `node --test ${newTestFile}`,
+    runDir: pkgA,
+    verifyScopes: [{ d: pkgA, c: `node --test ${newTestFile}`, sub: 1 }],
+    isVerify: true,
+    isFilteredSubset: true,
+    failed: false,
+    terminal: true
+  });
+  events.push({
+    ts: 1700,
+    stepIdx: 170,
+    kind: "cmd",
+    cmd: `node --test ${newTestFile}`,
+    runDir: pkgA,
+    verifyScopes: [{ d: pkgA, c: `node --test ${newTestFile}`, sub: 1 }],
+    isVerify: true,
+    isFilteredSubset: true,
+    failed: true,
+    terminal: true
+  });
+  const preEditAfterGraduate = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 172,
+      lastUserInput: "实现 Issue #33",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: newTestFile,
+          Target: '  assert.equal(lastBuild?.ruleId, "gradle");',
+          Replacement: '  assert.equal(lastBuild?.ruleId, "other");'
+        }
+      }
+    },
+    events,
+    state,
+    { settings, nowMs: 1800 }
+  );
+  assert.equal(preEditAfterGraduate.decision, "force_ask", "graduated new test file must be locked by red_phase_test_lock");
+  assert.equal(preEditAfterGraduate.reasonCode, "red_phase_test_lock");
+
+  // --- Part B: Newly-added test block inside an existing test file (87c290b2 L69 -> L73 -> L76) ---
+  let stateB = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 2000 };
+  const eventsB = [];
+  const l69Target = [
+    '  const pieces = ["cd ", "npm test"];',
+    "  for (let i = 0; i < 300; i++) {",
+    '    assert.equal(typeof pieces[i % 2], "string");',
+    "  }"
+  ].join("\n");
+  const l69Replacement = [
+    '  const pieces = ["cd ", "Set-Location ", "npm test"];',
+    "  for (let i = 0; i < 300; i++) {",
+    '    assert.equal(typeof pieces[i % 2], "string");',
+    "  }",
+    "",
+    "  // Linear-time ReDoS check on long adversarial Set-Location strings without `;`",
+    "  const tSl = performance.now();",
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000)), null);',
+    '  assert.ok(performance.now() - tSl < 100, "Adversarial Set-Location input without semicolon must reject in O(N)");',
+    '  const tmpDir = createSharedHelperFixture("unique-baseline-arg");'
+  ].join("\n");
+
+  const preL69 = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 69,
+      lastUserInput: "实现 Issue #32",
+      toolCall: { name: "edit_file", args: { Path: existingTestFile, Target: l69Target, Replacement: l69Replacement } }
+    },
+    eventsB,
+    stateB,
+    { settings, nowMs: 2100 }
+  );
+  assert.equal(preL69.decision, "allow");
+  assert.equal(preL69.stateChanged, true);
+  stateB = preL69.nextState;
+
+  // Verify no raw source text leaked into persisted state (hashes only!)
+  assert.equal(JSON.stringify(stateB.sessionUnbaselinedTests).includes("unwrapSafeCompoundCommand"), false);
+
+  // First run fails (red phase!)
+  eventsB.push({
+    ts: 2200,
+    stepIdx: 73,
+    kind: "cmd",
+    cmd: `Set-Location ${pkgA}; node --test tests/v1.2-property-fuzz.test.mjs`,
+    runDir: pkgA,
+    verifyScopes: [{ d: pkgA, c: "node --test tests/v1.2-property-fuzz.test.mjs", sub: 1 }],
+    isVerify: true,
+    isFilteredSubset: true,
+    failed: true,
+    terminal: true
+  });
+
+  // L76: editing INSIDE the newly-added 4-line ReDoS block -> ALLOW!
+  const l76Target = [
+    "  // Linear-time ReDoS check on long adversarial Set-Location strings without `;`",
+    "  const tSl = performance.now();",
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000)), null);',
+    '  assert.ok(performance.now() - tSl < 100, "Adversarial Set-Location input without semicolon must reject in O(N)");'
+  ].join("\n");
+  const l76Replacement = [
+    "  // Linear-time ReDoS check on long adversarial Set-Location strings (both without `;` and trailing `;` without command)",
+    "  const tSl = performance.now();",
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000))?.cdPath, null);',
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000) + ";"), null);',
+    '  assert.ok(performance.now() - tSl < 100, "Adversarial Set-Location inputs must complete in O(N)");'
+  ].join("\n");
+  const preL76 = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 76,
+      lastUserInput: "实现 Issue #32",
+      toolCall: { name: "edit_file", args: { Path: existingTestFile, Target: l76Target, Replacement: l76Replacement } }
+    },
+    eventsB,
+    stateB,
+    { settings, nowMs: 2300 }
+  );
+  assert.equal(preL76.decision, "allow", "editing newly-added unbaselined test block must be allowed in red phase");
+  stateB = preL76.nextState || stateB;
+
+  // Anti-bypass 1: editing pre-existing modified line (`pieces` array) -> STILL red_phase_test_lock!
+  const preTamperPieces = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 77,
+      lastUserInput: "实现 Issue #32",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: existingTestFile,
+          Target: '  const pieces = ["cd ", "Set-Location ", "npm test"];',
+          Replacement: '  const pieces = ["cd "];'
+        }
+      }
+    },
+    eventsB,
+    stateB,
+    { settings, nowMs: 2350 }
+  );
+  assert.equal(preTamperPieces.decision, "force_ask", "modified pre-existing lines must NEVER become unbaselined");
+  assert.equal(preTamperPieces.reasonCode, "red_phase_test_lock");
+
+  // Anti-bypass 2: editing an old test's single shared helper line surrounded by old context -> STILL red_phase_test_lock!
+  const preTamperOldShared = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 78,
+      lastUserInput: "实现 Issue #32",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: existingTestFile,
+          Target: 'test("old baseline test", () => {\n  const tmpDir = createSharedHelperFixture("unique-baseline-arg");\n  assert.equal(oldCompute(tmpDir), "baseline");\n});',
+          Replacement: 'test("old baseline test", () => {\n  const tmpDir = createSharedHelperFixture("tampered-arg");\n  assert.equal(oldCompute(tmpDir), "baseline");\n});'
+        }
+      }
+    },
+    eventsB,
+    stateB,
+    { settings, nowMs: 2360 }
+  );
+  assert.equal(preTamperOldShared.decision, "force_ask", "isolated matching line inside old test must stay locked");
+  assert.equal(preTamperOldShared.reasonCode, "red_phase_test_lock");
+
+  // Anti-bypass 3: if L69 itself had aborted (`failed: true`), its blocks are pruned and CANNOT unlock red-phase edits!
+  const eventsAborted = [
+    { ts: 2105, stepIdx: 69, kind: "edit", files: ["v1.2-property-fuzz.test.mjs"], failed: true, abortedNoWrite: true },
+    ...eventsB
+  ];
+  const preAfterAbort = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 79,
+      lastUserInput: "实现 Issue #32",
+      toolCall: { name: "edit_file", args: { Path: existingTestFile, Target: l76Target, Replacement: l76Replacement } }
+    },
+    eventsAborted,
+    preL69.nextState,
+    { settings, nowMs: 2370 }
+  );
+  assert.equal(preAfterAbort.decision, "force_ask", "aborted edit blocks must be pruned and never unlock red phase");
+  assert.equal(preAfterAbort.reasonCode, "red_phase_test_lock");
+});
+
+test("Sessions a861aa42 & 87c290b2 #4: Mode C strictly-additive mid-block pure-assertion insertion + plain comment update vs anti-bypass", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-mode-c-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  const pkgA = path.join(wsRoot, "agy-dart");
+  fs.mkdirSync(path.join(pkgA, "tests"), { recursive: true });
+  fs.writeFileSync(path.join(pkgA, "package.json"), JSON.stringify({ name: "agy-dart", scripts: { test: "node --test" } }), "utf8");
+  const fuzzFile = path.join(pkgA, "tests", "v1.2-property-fuzz.test.mjs");
+  const baseBlock = [
+    "  // Linear-time ReDoS check on long adversarial Set-Location strings (both without `;` and trailing `;` without command)",
+    "  const tSl = performance.now();",
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000))?.cdPath, null);',
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000) + ";"), null);',
+    '  assert.ok(performance.now() - tSl < 100, "Adversarial Set-Location inputs must complete in O(N)");'
+  ].join("\n");
+  fs.writeFileSync(fuzzFile, baseBlock + "\n", "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const redState = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const redEvents = [
+    { ts: 1000, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: pkgA, isVerify: true, failed: true, terminal: true }
+  ];
+  const runRedEdit = (Target, Replacement) =>
+    evaluatePreToolUse(
+      {
+        cwd: wsRoot,
+        workspacePaths: [wsRoot],
+        lastUserInput: "修复 ReDoS 回溯",
+        toolCall: { name: "edit_file", args: { Path: fuzzFile, Target, Replacement } }
+      },
+      redEvents,
+      redState,
+      { settings, nowMs: 1100 }
+    );
+
+  // 1. Exact 87c290b2 L86 repro: plain comment update + 2 pure assert.equal() inserted before preserved assert.ok() -> ALLOW
+  const l86Replacement = [
+    "  // Linear-time ReDoS check on long adversarial Set-Location / trailing-2>&1 strings",
+    "  const tSl = performance.now();",
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000))?.cdPath, null);',
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000) + ";"), null);',
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location " + "a".repeat(20000) + " ".repeat(20000) + "x2>&1"), null);',
+    '  assert.equal(unwrapSafeCompoundCommand("Set-Location sub; npm" + " ".repeat(20000) + "test")?.cdPath, "sub");',
+    '  assert.ok(performance.now() - tSl < 100, "Adversarial Set-Location inputs must complete in O(N)");'
+  ].join("\n");
+  assert.equal(
+    runRedEdit(baseBlock, l86Replacement).decision,
+    "allow",
+    "plain comment update + pure assertions inserted before preserved assertions must be allowed in red phase"
+  );
+
+  // 2. Adversarial mid-block bypass attempts MUST STILL trigger force_ask!
+  const evilMidEdits = [
+    // (a) Same-line semicolon smuggling non-assertion side-effect call before preserved assertion
+    baseBlock.replace(
+      '  assert.ok(performance.now() - tSl < 100',
+      '  assert.equal(1, 1); helperMutateGlobal();\n  assert.ok(performance.now() - tSl < 100'
+    ),
+    // (b) Variable shadowing (`const tSl = ...`) before preserved assertion
+    baseBlock.replace(
+      '  assert.ok(performance.now() - tSl < 100',
+      '  const tSl = performance.now();\n  assert.equal(1, 1);\n  assert.ok(performance.now() - tSl < 100'
+    ),
+    // (c) Mutating call (`.push(...)`) before preserved assertion
+    baseBlock.replace(
+      '  assert.ok(performance.now() - tSl < 100',
+      '  items.push("pass");\n  assert.equal(1, 1);\n  assert.ok(performance.now() - tSl < 100'
+    ),
+    // (d) Directive comment (`// eslint-disable-next-line` or `// @ts-ignore`) replacing plain comment
+    l86Replacement.replace(
+      "  // Linear-time ReDoS check on long adversarial Set-Location / trailing-2>&1 strings",
+      "  // @ts-ignore"
+    ),
+    // (e) Block comment `/*` smuggled before preserved assertion
+    baseBlock.replace(
+      "  const tSl = performance.now();",
+      "  /* hijack\n  const tSl = performance.now();"
+    ),
+    // (f) Changing an existing preserved line (`< 100` -> `< 500`) while adding assertions
+    l86Replacement.replace("< 100", "< 500"),
+    // (g) Comment-only edit with ZERO added assertions
+    baseBlock.replace(
+      "  // Linear-time ReDoS check on long adversarial Set-Location strings (both without `;` and trailing `;` without command)",
+      "  // Updated comment only"
+    )
+  ];
+  for (const evil of evilMidEdits) {
+    const res = runRedEdit(baseBlock, evil);
+    assert.equal(res.decision, "force_ask", `adversarial Mode C bypass must be blocked:\n${evil.slice(0, 160)}`);
+  }
+});
