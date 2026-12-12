@@ -27,12 +27,12 @@ Requires **Google Antigravity Desktop** and **Node.js 20+** (no Python). Run the
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.5/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.6/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.5/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.6/install.sh | sh
 ```
 
 **Active immediately after reload:** **Free-Tier Protection**, **Auto-Retry (3×)**, and the zero-quota **Anti-Shortcut Integrity Guard** turn on by default—failing tests, fake-green masking (`|| true`), or unimplemented stubs bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16
 <summary>Other install options (offline SHA-256 ZIP, Git clone, standalone rules, optional MCP stdio)</summary>
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.16.5.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.16.5.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.16.6.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.16.6.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 
@@ -144,7 +144,7 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 - **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 
-Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.5/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.5/docs/proposals/free-tier-v2.3.md)
+Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.6/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.6/docs/proposals/free-tier-v2.3.md)
 
 ### 5. Sidecar panel & verified self-updates
 
@@ -235,6 +235,12 @@ npm run pack:release
 ## Recent Updates
 
 See [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases) for full release history and verified packages.
+
+### v2.16.6
+
+- **Fewer false denials on PowerShell multi-check scripts**: Multi-step Windows PowerShell verification scripts that print section banners (`Write-Output` / `Write-Host`), save each check's exit code (`$rc1 = $LASTEXITCODE`, `$rc2 = $LASTEXITCODE`, …), and fail non-zero if any captured check failed (`if ($rc1 -ne 0 -or $rc2 -ne 0) { exit 1 }`) now run cleanly without tripping the fake-green guard. Truly exit-masking patterns—such as unguarded `; Write-Output`, omitted exit variables, `-and` instead of `-or`, or wrapping tests inside `Write-Output (npm test)` / `echo (npm test)`—remain strictly blocked.
+- **Multi-repo absolute test paths now clear cleanly after full-suite passes**: When a targeted test run from a multi-repo workspace root passes explicit paths inside a single subproject (such as `node --test repo/tests/...`), `agy-cmd` now attributes that failure to the subproject itself—so a subsequent full-suite pass (`npm --prefix repo test`) clears the failure without spurious Stop-hook retries, while cross-repo test runs stay strictly isolated and hook-denied commands never leave ghost failures.
+- **No more false red-phase lock popups on brand-new test code or mid-block assertion additions**: Debugging newly created test files or newly added test blocks that have never passed yet—as well as updating a plain comment and inserting pure assertions inside preserved test code—no longer triggers redundant red-phase confirmation popups. Test-weakening protection (dropped assertions, `.skip`, semantic downgrades) stays fully enforced, and newly added tests automatically graduate into the red-phase lock as soon as they pass once.
 
 ### v2.16.5
 
