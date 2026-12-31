@@ -11,6 +11,7 @@
  * compatibility with existing <= v2.13.4 online self-updaters.
  */
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -567,6 +568,13 @@ if (!directRun) {
     bootRecovery = await recoverInterruptedUpdateBootstrap(pluginRoot);
   } catch (err) {
     console.error("[agy-cmd panel] boot recovery warning:", err?.message || err);
+  }
+  const panelDir = path.dirname(fileURLToPath(import.meta.url));
+  if (fs.existsSync(path.join(panelDir, "bridge-v5.zip")) && !fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
+    const migration = spawnSync(process.execPath, [path.join(panelDir, "finish-v5.mjs")], {
+      windowsHide: true, stdio: ["ignore", "ignore", "inherit"]
+    });
+    if (migration.status !== 0) console.error("[agy-cmd] v5 migration incomplete. Restart the panel to retry.");
   }
   try {
     const runtime = await import("./server-runtime.mjs");

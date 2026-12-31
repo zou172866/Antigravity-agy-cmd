@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +78,24 @@ func run(parent context.Context, root string, out, errOut io.Writer) int {
 		if err == nil && app && recovered == "recovered" {
 			after := snapshot(backendFiles(root))
 			if len(before) != len(after) || len(after) > 0 && before[0] != after[0] {
+				return 0
+			}
+		}
+	}
+	// The host pinned this one launch to the v4 binary. Keep serving v4
+	// if the v5 runtime or SDK is unavailable, or recovery is still pending.
+	dir := filepath.Join(root, "sidecars", "panel")
+	if _, err := os.Stat(filepath.Join(dir, "bridge-v5.zip")); app && err == nil {
+		if status, _ := update.MarkerStatus(root); status == "clean" {
+			finish := exec.CommandContext(parent, "node", filepath.Join(dir, "finish-v5.mjs"))
+			finish.Stderr = errOut
+			if finish.Run() == nil {
+				server := exec.CommandContext(parent, "node", filepath.Join(dir, "server.mjs"))
+				server.Stdin, server.Stdout, server.Stderr = os.Stdin, out, errOut
+				if err := server.Run(); err != nil {
+					fmt.Fprintln(errOut, err)
+					return 1
+				}
 				return 0
 			}
 		}

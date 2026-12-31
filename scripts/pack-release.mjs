@@ -30,7 +30,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const BUNDLE_ROOT_FILES = [...BUNDLE_MANIFEST.bundleRootFiles];
-const BUNDLE_DIRS = [...BUNDLE_MANIFEST.bundleDirs];
+const BUNDLE_DIRS = BUNDLE_MANIFEST.bundleDirs.filter(dir => dir !== "test");
 
 function collectBundleEntries(repoRoot) {
   const entries = [];

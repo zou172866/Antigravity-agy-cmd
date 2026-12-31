@@ -3783,13 +3783,15 @@ test("Review v2.14.8 #8: unpacked release ZIP runs pure-Node npm test cleanly wi
   const summary = await packRelease({ repoRoot: REPO_ROOT, outDir });
   const zipBuf = fs.readFileSync(summary.zipPath);
   const extracted = await readReleaseArchive(zipBuf);
-  assert.equal(extracted.has("test/setup-cli.test.mjs"), true, "ZIP must bundle test/setup-cli.test.mjs");
+  assert.equal([...extracted.keys()].some(k => k.startsWith("test/")), false, "ZIP must exclude test/");
   assert.equal(extracted.has("skills/agy-cmd/scripts/setup-auto-router.mjs"), true, "ZIP must bundle pure-Node CLI");
   assert.equal(extracted.has("skills/agy-cmd/scripts/setup_auto_router.py"), true, "ZIP must keep .py compat shim");
   assert.equal([...extracted.keys()].some((k) => k.startsWith("scripts/")), false, "ZIP must exclude scripts/");
 
   const extractedRoot = path.join(tmp, "extracted", `agy-cmd-v${summary.version}`);
   writeBundleToDir(extractedRoot, extracted);
+  // Exercise the extracted runtime with the source suite without shipping it.
+  fs.cpSync(path.join(REPO_ROOT, "test"), path.join(extractedRoot, "test"), { recursive: true });
 
   // Strip Python from PATH so unpacked ZIP test suite proves zero Python runtime dependency
   const nodeDir = path.dirname(process.execPath);

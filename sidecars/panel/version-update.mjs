@@ -1124,7 +1124,7 @@ async function removeEmptyDirsRecursive(dirPath, rootDir) {
   }
 }
 
-async function replaceInstalledFiles(
+export async function replaceInstalledFiles(
   root,
   stageDir,
   backupDir,

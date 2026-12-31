@@ -1138,21 +1138,7 @@ export async function listenOnSafeLoopbackPort(server, port = 0, { host = "127.0
   return typeof addr === "object" && addr ? addr.port : port;
 }
 
-export async function start({ bootRecovery = null } = {}) {
-  const stateDir = resolveStateDir(process.env);
-  const csrfToken = crypto.randomBytes(24).toString("hex");
-  const pluginRoot = DEFAULT_PLUGIN_ROOT;
-  let recoveredOnBoot = bootRecovery?.status === "recovered";
-  if (!bootRecovery && fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
-    try {
-      const { recoverInterruptedUpdate } = await import("./version-update.mjs");
-      const rec = await recoverInterruptedUpdate(pluginRoot, { reclaimStale: true });
-      recoveredOnBoot = rec?.status === "recovered";
-    } catch {
-      // Keep running so the panel can surface recovery state instead of crash-looping.
-    }
-  }
-
+export async function loadPanelSdk(pluginRoot) {
   let SidecarApp = null;
   let SidecarResponse = null;
   const sdkCandidates = [];
@@ -1182,7 +1168,26 @@ export async function start({ bootRecovery = null } = {}) {
     }
   }
 
-  if (shouldUseSidecarSdk(process.env, Boolean(SidecarApp))) {
+  return shouldUseSidecarSdk(process.env, Boolean(SidecarApp)) ? { SidecarApp, SidecarResponse } : {};
+}
+
+export async function start({ bootRecovery = null } = {}) {
+  const stateDir = resolveStateDir(process.env);
+  const csrfToken = crypto.randomBytes(24).toString("hex");
+  const pluginRoot = DEFAULT_PLUGIN_ROOT;
+  let recoveredOnBoot = bootRecovery?.status === "recovered";
+  if (!bootRecovery && fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
+    try {
+      const { recoverInterruptedUpdate } = await import("./version-update.mjs");
+      const rec = await recoverInterruptedUpdate(pluginRoot, { reclaimStale: true });
+      recoveredOnBoot = rec?.status === "recovered";
+    } catch {
+      // Keep running so the panel can surface recovery state instead of crash-looping.
+    }
+  }
+
+  const { SidecarApp, SidecarResponse } = await loadPanelSdk(pluginRoot);
+  if (SidecarApp) {
     if (recoveredOnBoot && bootRecovery?.serverEntryChanged) {
       // Respawn cleanly with the freshly restored bootstrap entry via restart_policy: always.
       process.exit(0);
