@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { loadPanelSdk } from "./server-runtime.mjs";
-import { verifyManifestSignature } from "./manifest-signature.mjs";
+import { verifyBridgeRelease } from "./bridge-release.mjs";
 import { readReleaseArchive, verifyArchiveSha256 } from "./update-archive.mjs";
 import { replaceInstalledFiles, resolveInstalledRoot, shouldPreserveExecutableMode } from "./version-update.mjs";
 
@@ -18,12 +18,10 @@ if (!(await loadPanelSdk(root)).SidecarApp) {
 const json = async name => JSON.parse(await readFile(join(root, name), "utf8"));
 const release = await json("sidecars/panel/bridge-v5.json");
 const plugin = await json("plugin.json");
-if (Number(process.versions.node.split(".")[0]) < 20 ||
-    plugin.name !== "agy-cmd" || plugin.version !== "5.0.2" ||
-    release.version !== plugin.version || release.tag !== "v5.0.2" ||
-    release.assetName !== "agy-cmd-node-v5.0.2.zip" || !verifyManifestSignature(release).ok) {
-  throw new Error("Expected Node.js 20+ and the signed agy-cmd v5.0.2 release");
+if (Number(process.versions.node.split(".")[0]) < 20 || plugin.name !== "agy-cmd") {
+  throw new Error("Expected Node.js 20+ and an installed agy-cmd plugin");
 }
+verifyBridgeRelease(release, plugin.version);
 const archive = await readFile(join(directory, "bridge-v5.zip"));
 verifyArchiveSha256(archive, release.assetSha256);
 const files = await readReleaseArchive(archive);

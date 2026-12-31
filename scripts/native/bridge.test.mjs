@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readReleaseArchive } from "../../sidecars/panel/update-archive.mjs";
+import { verifyBridgeRelease } from "../../sidecars/panel/bridge-release.mjs";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const release = "sidecars/panel/bridge-v5.zip";
@@ -15,6 +16,8 @@ const source = path.join(repo, release);
 test("the v4 bridge validates the official payload before replacing only the installed plugin", {
   skip: !fs.existsSync(source) && "requires the prepared v4 bridge tree"
 }, async (t) => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(repo, "sidecars/panel/bridge-v5.json")));
+  assert.throws(() => verifyBridgeRelease(manifest, "5.0.0" === manifest.version ? "5.0.1" : "5.0.0"), /matching signed/);
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-bridge-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, ".gemini", "config");
